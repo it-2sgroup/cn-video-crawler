@@ -23,15 +23,15 @@ from videodl.modules.sources.haokan import HaokanVideoClient
 from videodl.modules.sources.weibo import WeiboVideoClient
 from videodl.modules.common import CommonVideoClientBuilder
 
-from vslg_ai_crawler import config
-from vslg_ai_crawler.dedup import DedupManager
-from vslg_ai_crawler.analyzer import analyze_heuristic, sanitize_slug
-from vslg_ai_crawler.discovery import VideoCandidate
-from vslg_ai_crawler.downloader import DownloadedMedia, stream_download_file
-from vslg_ai_crawler.mega_vertical_cn_crawler import (
-    VERT_OUTPUT_DIR,
-    VERT_CSV_PATH,
+from cn_video_crawler import config
+from cn_video_crawler.dedup import DedupManager
+from cn_video_crawler.analyzer import analyze_heuristic, sanitize_slug
+from cn_video_crawler.discovery import VideoCandidate
+from cn_video_crawler.downloader import DownloadedMedia, stream_download_file
+from cn_video_crawler.vertical_crawler import (
+    ACTIVE_TOPIC,
     PF_DISPLAY,
+    configure_topic_profile,
     discover_bilibili_vertical,
     download_bilibili_mp4,
     is_strict_vslg_relevant,
@@ -154,10 +154,17 @@ def check_and_dl_weibo_vertical(oid: str, fallback_title: str, query: str, wb_ba
 
 def run_g1_g2_nologin(max_new: int = 150, page_start: int = 1):
     t0 = time.time()
-    os.makedirs(VERT_OUTPUT_DIR, exist_ok=True)
+    out_dir = ACTIVE_TOPIC["output_dir"]
+    csv_path = ACTIVE_TOPIC["csv_path"]
+    t_prefix = ACTIVE_TOPIC["prefix"]
+    t_def_slug = ACTIVE_TOPIC["default_slug"]
+    q_pool = ACTIVE_TOPIC["queries"] if ACTIVE_TOPIC["name"] != "vslg" else HAOKAN_PORTRAIT_QUERIES
+    bili_pool = ACTIVE_TOPIC["queries"] if ACTIVE_TOPIC["name"] != "vslg" else OEM_FACTORY_ECOM_QUERIES
+
+    os.makedirs(out_dir, exist_ok=True)
     os.makedirs(G1G2_STAGING, exist_ok=True)
-    dedup = DedupManager(config.DRIVE_PROJECT_ROOT, config.HISTORY_PATH)
-    existing_fns = set(os.listdir(VERT_OUTPUT_DIR))
+    dedup = DedupManager(config.DRIVE_PROJECT_ROOT if ACTIVE_TOPIC["name"] == "vslg" else out_dir, config.HISTORY_PATH)
+    existing_fns = set(os.listdir(out_dir))
     start_count = len([f for f in existing_fns if f.lower().endswith(".mp4")])
 
     # 1. Cookie-warmed Baidu PC Video Search -> Haokan VIDs
@@ -167,7 +174,7 @@ def run_g1_g2_nologin(max_new: int = 150, page_start: int = 1):
     except Exception:
         pass
     hk_ids = {}
-    for q in HAOKAN_PORTRAIT_QUERIES:
+    for q in q_pool[:20]:
         time.sleep(random.uniform(0.85, 1.25))
         try:
             rb = bsess.get(
@@ -184,9 +191,9 @@ def run_g1_g2_nologin(max_new: int = 150, page_start: int = 1):
         except Exception:
             break
 
-    # 2. Group 2 OEM Factory & E-Commerce Bilibili Vertical Shorts
+    # 2. Bilibili Vertical Shorts
     bili_verts = discover_bilibili_vertical(
-        OEM_FACTORY_ECOM_QUERIES,
+        bili_pool[:25],
         dedup=dedup,
         existing_files=existing_fns,
         page_start=page_start,
@@ -194,9 +201,9 @@ def run_g1_g2_nologin(max_new: int = 150, page_start: int = 1):
         max_bvs_to_check=250,
     )
 
-    # 3. Gentle Yahoo Weibo & Haokan Discovery
+    # 3. Gentle Yahoo Weibo Discovery
     wb_ids = {}
-    for q in HAOKAN_PORTRAIT_QUERIES[:12]:
+    for q in q_pool[:12]:
         time.sleep(random.uniform(0.95, 1.35))
         try:
             with DDGS(timeout=8) as d:
@@ -255,11 +262,11 @@ def run_g1_g2_nologin(max_new: int = 150, page_start: int = 1):
                 pf = res["platform"]
                 pf_disp = PF_DISPLAY.get(pf, pf.capitalize())
                 short_id = re.sub(r"[^A-Za-z0-9]", "", res["item_id"])[-12:]
-                vc = VideoCandidate(pf, res["item_id"], res["url"], res["title"], "", "General_VSLG", str(res["query"]))
+                vc = VideoCandidate(pf, res["item_id"], res["url"], res["title"], "", ACTIVE_TOPIC["name"], str(res["query"]))
                 dm = DownloadedMedia(vc, res["local_path"], res["title"], res["duration"], res["width"], res["height"], "")
-                heur = analyze_heuristic(dm, "")
-                fname = f"VSLG_Doc9x16_{sanitize_slug(heur.vn_slug)}_{pf_disp}_{short_id}.mp4"
-                dst = os.path.join(VERT_OUTPUT_DIR, fname)
+                heur = analyze_heuristic(dm, "", default_slug=t_def_slug)
+                fname = f"{t_prefix}_Doc9x16_{sanitize_slug(heur.vn_slug, t_def_slug)}_{pf_disp}_{short_id}.mp4"
+                dst = os.path.join(out_dir, fname)
                 if os.path.exists(dst):
                     os.remove(res["local_path"])
                     continue
@@ -267,6 +274,7 @@ def run_g1_g2_nologin(max_new: int = 150, page_start: int = 1):
                 saved_new += 1
                 saved_mix[pf] += 1
                 dedup.register({
+                    "topic": ACTIVE_TOPIC["name"],
                     "filename": fname,
                     "saved_path": dst,
                     "platform": pf,
@@ -284,16 +292,28 @@ def run_g1_g2_nologin(max_new: int = 150, page_start: int = 1):
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
-    rows = rebuild_vertical_csv(VERT_OUTPUT_DIR, VERT_CSV_PATH, dedup.history_records)
+    rows = rebuild_vertical_csv(out_dir, csv_path, dedup.history_records)
     shutil.rmtree(G1G2_STAGING, ignore_errors=True)
-    print(f"[G1+G2 No-Login Done in {time.time()-t0:.1f}s] Added +{saved_new} ({dict(saved_mix)}) -> Total={rows}", flush=True)
+    print(f"[No-Login Portal Crawler Done in {time.time()-t0:.1f}s] Added +{saved_new} ({dict(saved_mix)}) -> Total={rows}", flush=True)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="No-Login Group 1 & Group 2 Vertical 9:16 Chinese Video Crawler")
+    ap = argparse.ArgumentParser(description="No-Login Chinese Video Portal Crawler (Haokan vodVideoHW, Weibo H5, Bilibili Shorts)")
+    ap.add_argument("--preset", default="", help="Topic preset name or JSON path")
+    ap.add_argument("--query", action="append", help="Chinese search keyword(s) (repeatable)")
+    ap.add_argument("--must-contain", default="", help="Comma-separated core Chinese terms")
+    ap.add_argument("--output-dir", default="", help="Output folder")
+    ap.add_argument("--prefix", default="", help="Filename prefix")
     ap.add_argument("--max-new", type=int, default=150)
     ap.add_argument("--page-start", type=int, default=1)
     args = ap.parse_args()
+    configure_topic_profile(
+        preset=args.preset,
+        queries=args.query,
+        must_contain=args.must_contain,
+        output_dir=args.output_dir,
+        prefix=args.prefix,
+    )
     run_g1_g2_nologin(max_new=args.max_new, page_start=args.page_start)
 
 

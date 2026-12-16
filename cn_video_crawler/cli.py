@@ -9,14 +9,14 @@ import time
 from collections import defaultdict
 from typing import List
 
-# Allow running directly via `python d:\dowload video\vslg_ai_crawler\cli.py`
+# Allow running directly via `python D:\project\cn-video-crawler\cn_video_crawler\cli.py`
 if __package__ is None or __package__ == "":
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from vslg_ai_crawler import config
-    from vslg_ai_crawler.dedup import DedupManager
-    from vslg_ai_crawler.discovery import VideoCandidate, discover_parallel, parse_direct_url
-    from vslg_ai_crawler.downloader import MultiPlatformDownloader
-    from vslg_ai_crawler.analyzer import VideoSceneAnalyzer, build_scene_filename
+    from cn_video_crawler import config
+    from cn_video_crawler.dedup import DedupManager
+    from cn_video_crawler.discovery import VideoCandidate, discover_parallel, parse_direct_url
+    from cn_video_crawler.downloader import MultiPlatformDownloader
+    from cn_video_crawler.analyzer import VideoSceneAnalyzer, build_scene_filename
 else:
     from . import config
     from .dedup import DedupManager

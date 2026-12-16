@@ -1,0 +1,23 @@
+{
+  "name": "template_new_topic",
+  "prefix": "TayDauMoBep",
+  "default_slug": "TayRuaNhaBep",
+  "output_dir": "D:\\data\\cn-video-crawler\\outputs\\tay_dau_mo_bep_9x16",
+  "vertical_only": true,
+  "queries": [
+    "厨房重油污净",
+    "油烟机清洗剂测评",
+    "沉浸式清洁厨房油污",
+    "强力去油污喷雾实测",
+    "锅底黑垢清洁剂"
+  ],
+  "must_contain_core": [
+    "油污", "油烟机", "厨房", "锅底", "灶台", "去油"
+  ],
+  "must_contain_action": [
+    "洗", "清", "洁", "净", "喷", "泡", "除", "垢", "实测", "测评"
+  ],
+  "exclude_terms": [
+    "电视剧", "电影", "综艺", "MV", "新闻"
+  ]
+}

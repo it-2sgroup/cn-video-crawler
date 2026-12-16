@@ -99,7 +99,7 @@ Trả về đúng JSON (không markdown):
         return None
 
 
-def analyze_heuristic(media: DownloadedMedia, sheet_path: str) -> SceneAnalysis:
+def analyze_heuristic(media: DownloadedMedia, sheet_path: str = "", default_slug: str = "Video") -> SceneAnalysis:
     text = f"{media.resolved_title} {media.candidate.title} {media.candidate.snippet}"
     scenes: List[str] = []
 
@@ -168,25 +168,39 @@ def analyze_heuristic(media: DownloadedMedia, sheet_path: str) -> SceneAnalysis:
     elif "异味" in text:
         parts.append("KhuMuiLongGiat")
 
-    slug = "_".join(parts[:3]) if parts else "VeSinhLongMayGiat"
+    # Generic Chinese viral short-video format tags (works across all niches/products!)
+    if "测评" in text or "实测" in text or "横评" in text:
+        parts.append("ReviewThucTe")
+    if "对比" in text or "前后" in text:
+        parts.append("SoSanhTruocSau")
+    if "实验" in text:
+        parts.append("ThiNghiem")
+    if "教程" in text or "方法" in text or "妙招" in text:
+        parts.append("HuongDan")
+    if "工厂" in text or "厂家" in text or "源头" in text or "代工" in text:
+        parts.append("XuongGoc")
+    if "开箱" in text:
+        parts.append("Unboxing")
+
+    slug = "_".join(dict.fromkeys(parts)) if parts else default_slug
     return SceneAnalysis(
         is_relevant=True,
         has_platform_watermark=False,
         scenes=scenes,
-        vn_slug=sanitize_slug(slug),
+        vn_slug=sanitize_slug(slug, default_slug),
         summary_vi=media.resolved_title[:120],
         contact_sheet_path=sheet_path or "",
         method="semantic_heuristic",
     )
 
 
-def sanitize_slug(text: str) -> str:
+def sanitize_slug(text: str, fallback: str = "Video") -> str:
     clean = re.sub(r"[^A-Za-z0-9_-]+", "_", text).strip("_")
     clean = re.sub(r"_+", "_", clean)
-    return clean[:48] or "VeSinhLongGiat"
+    return clean[:48] or fallback
 
 
-def build_scene_filename(scenes: List[str], vn_slug: str, platform: str, item_id: str) -> str:
+def build_scene_filename(scenes: List[str], vn_slug: str, platform: str, item_id: str, prefix: str = "Video") -> str:
     pf_map = {
         "douyin": "Douyin",
         "xiaohongshu": "Xiaohongshu",
@@ -203,7 +217,7 @@ def build_scene_filename(scenes: List[str], vn_slug: str, platform: str, item_id
     pf_label = pf_map.get(platform.lower(), platform.capitalize())
     short_id = re.sub(r"[^A-Za-z0-9]", "", item_id)[-12:]
     slug = sanitize_slug(vn_slug)
-    return f"VSLG_{slug}_{pf_label}_{short_id}.mp4"
+    return f"{sanitize_slug(prefix)}_{slug}_{pf_label}_{short_id}.mp4"
 
 
 class VideoSceneAnalyzer:

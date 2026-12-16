@@ -1,18 +1,14 @@
-"""Configuration and deep multi-platform keyword pool for VSLG Saiza AI Video Crawler."""
+"""Configuration and default keyword pool for CN Multi-Platform Short-Video AI Crawler."""
 import os
 
-# Existing project root on Google Drive (used for deduplication only - NEVER modified)
-DRIVE_PROJECT_ROOT = r"G:\My Drive\1. VỆ SINH LỒNG GIẶT - SAIZA"
-
-# Target parent directory requested by user
+# Default project root on Google Drive (optional; overridable via CLI --output-dir / --preset)
+DRIVE_PROJECT_ROOT = os.environ.get("CN_CRAWLER_DRIVE_ROOT", r"G:\My Drive\1. VỆ SINH LỒNG GIẶT - SAIZA")
 TARGET_PARENT_DIR = os.path.join(DRIVE_PROJECT_ROOT, "3. Voice Viral - VSLG")
-
-# Single dedicated neat subfolder created by our AI tool (all crawled videos go flat here)
 DEFAULT_OUTPUT_DIR = os.path.join(TARGET_PARENT_DIR, "00_AI_Crawled_NoWatermark")
 
 # Local workspace staging & metadata cache (stored under DATA_ROOT per D:\project\AGENTS.md)
 DATA_ROOT = os.environ.get("DATA_ROOT", r"D:\data")
-LOCAL_WORK_DIR = os.environ.get("VSLG_DATA", os.path.join(DATA_ROOT, "vslg-ai-crawler"))
+LOCAL_WORK_DIR = os.environ.get("CN_CRAWLER_DATA", os.path.join(DATA_ROOT, "cn-video-crawler"))
 STAGING_DIR = os.path.join(LOCAL_WORK_DIR, "staging")
 SHEETS_DIR = os.path.join(LOCAL_WORK_DIR, "contact_sheets")
 HISTORY_PATH = os.path.join(LOCAL_WORK_DIR, "crawl_history.json")

@@ -1,13 +1,11 @@
-# AGENTS.md — Quy tắc làm việc trong repo `vslg-ai-crawler`
+# AGENTS.md — Quy tắc làm việc trong repo `cn-video-crawler`
 
 Tuân thủ bản đồ chung tại `D:\project\AGENTS.md`:
 
 1. **Tách biệt Code và Data:**
-   - Toàn bộ mã nguồn nằm tại `D:\project\vslg-ai-crawler\`. Không lưu video `.mp4`, ảnh chụp `contact_sheets`, hay thư mục `staging*` bên trong `D:\project\vslg-ai-crawler\`.
-   - Toàn bộ dữ liệu runtime (`crawl_history.json`, `contact_sheets\`, `staging*\`) nằm tại `D:\data\vslg-ai-crawler\` (đọc qua biến môi trường `VSLG_DATA` hoặc `$DATA_ROOT\vslg-ai-crawler` trong `vslg_ai_crawler/config.py`).
-2. **Đích lưu video trên Google Drive:**
-   - Tuyệt đối không ghi đè hoặc đưa file vào các thư mục gốc sẵn có của người dùng trong `G:\My Drive\1. VỆ SINH LỒNG GIẶT - SAIZA\`.
-   - Chỉ ghi vào các thư mục chiến dịch riêng dưới `3. Voice Viral - VSLG\` (`00_AI_Crawled_NoWatermark`, `01_ChienDich_Hook_NhungLongGiat_NoWatermark`, `02_ChienDich_VSLG_KhungDoc_TikTok_DaNenTang_TQ`) và luôn tải/probe trên ổ cứng cục bộ `D:\data\vslg-ai-crawler\staging*` trước khi `shutil.move` sang `G:\My Drive`.
-3. **Bộ lọc chiến dịch khung dọc TikTok (`mega_vertical_cn_crawler.py` & `g1_g2_nologin_crawler.py`):**
-   - Chặn cứng 100% YouTube (`0% YouTube`).
-   - Kiểm tra 100% khung hình dọc qua `ffprobe` tính cả cờ xoay `rotate 90°/270°` (`height > width`, `height / width >= 1.12`).
+   - Mã nguồn nằm tại `D:\project\cn-video-crawler\`. Không lưu video `.mp4`, ảnh chụp `contact_sheets`, hay thư mục `staging*` bên trong `D:\project\cn-video-crawler\`.
+   - Toàn bộ dữ liệu runtime (`crawl_history.json`, `contact_sheets\`, `outputs\`, `staging*\`) nằm tại `D:\data\cn-video-crawler\` (đọc qua biến môi trường `CN_CRAWLER_DATA` hoặc `$DATA_ROOT\cn-video-crawler` trong `cn_video_crawler/config.py`).
+2. **Hỗ trợ đa ngành hàng / đa chủ đề video:**
+   - Mọi chủ đề/sản phẩm mới có thể truyền trực tiếp qua CLI (`--query`, `--keywords-file`, `--must-contain`, `--exclude`, `--prefix`, `--output-dir`) hoặc tạo file cấu hình JSON trong `presets/<ten_chu_de>.json` rồi gọi `--preset <ten_chu_de>`.
+3. **Bộ lọc khung dọc TikTok (`vertical_crawler.py` & `nologin_portal_crawler.py`):**
+   - Mặc định chặn 100% YouTube và chỉ giữ video khung dọc `height > width` (`height / width >= 1.12`, tính cả cờ xoay `rotate 90°/270°`); có thể mở cả video ngang nếu truyền `--allow-horizontal`.

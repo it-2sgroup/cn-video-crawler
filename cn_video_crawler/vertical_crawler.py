@@ -1,6 +1,6 @@
-"""Industrial-Scale Multi-Platform Chinese Vertical-Only (9:16 TikTok-Ready, Zero YouTube) VSLG Video Crawler.
+"""Industrial-Scale Multi-Platform Chinese Short-Video AI Crawler (Any Topic/Niche, Vertical 9:16 TikTok-Ready, Zero Watermark, Zero YouTube).
 
-Supported Chinese Platforms (100% Portrait height > width enforced, 0% YouTube):
+Supported Chinese Platforms (100% Portrait height > width enforced by default, 0% YouTube):
   1. Douyin (抖音)
   2. Xiaohongshu / RedNote (小红书)
   3. Bilibili Vertical Shorts (哔哩哔哩竖屏短视频 - pre-filtered via dimension API with curl_cffi Chrome TLS!)
@@ -47,11 +47,11 @@ from videodl.modules.sources.zhihu import ZhihuVideoClient
 from videodl.modules.sources.acfun import AcFunVideoClient
 from videodl.modules.sources.haokan import HaokanVideoClient
 
-from vslg_ai_crawler import config
-from vslg_ai_crawler.dedup import DedupManager
-from vslg_ai_crawler.analyzer import analyze_heuristic, sanitize_slug
-from vslg_ai_crawler.discovery import VideoCandidate
-from vslg_ai_crawler.downloader import DownloadedMedia, stream_download_file, VID_TAG_RE
+from cn_video_crawler import config
+from cn_video_crawler.dedup import DedupManager
+from cn_video_crawler.analyzer import analyze_heuristic, sanitize_slug
+from cn_video_crawler.discovery import VideoCandidate
+from cn_video_crawler.downloader import DownloadedMedia, stream_download_file, VID_TAG_RE
 
 DRIVE_PARENT = r"G:\My Drive\1. VỆ SINH LỒNG GIẶT - SAIZA\3. Voice Viral - VSLG"
 VERT_OUTPUT_DIR = os.path.join(DRIVE_PARENT, "02_ChienDich_VSLG_KhungDoc_TikTok_DaNenTang_TQ")
@@ -193,18 +193,108 @@ def strip_html(text: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", "", text)).strip()
 
 
-def is_strict_vslg_relevant(title: str, snippet: str = "", platform: str = "", query: str = "") -> bool:
+# Dynamic Active Topic Profile (allows crawling ANY product/video niche via --preset / --query / --must-contain!)
+ACTIVE_TOPIC = {
+    "name": "vslg",
+    "prefix": "VSLG",
+    "default_slug": "VeSinhLongMayGiat",
+    "output_dir": VERT_OUTPUT_DIR,
+    "csv_path": VERT_CSV_PATH,
+    "vertical_only": True,
+    "queries": list(MASSIVE_CN_VSLG_QUERIES),
+    "core_terms": list(STRICT_WASHER_CORE),
+    "action_terms": list(STRICT_CLEANING_ACTION),
+    "bad_terms": list(STRICT_BAD_TERMS),
+}
+
+
+def configure_topic_profile(
+    preset: str = "",
+    queries: list[str] | None = None,
+    keywords_file: str = "",
+    must_contain: str = "",
+    exclude: str = "",
+    output_dir: str = "",
+    prefix: str = "",
+    allow_horizontal: bool = False,
+):
+    """Configure ACTIVE_TOPIC dynamically for any product, niche, or JSON preset."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    custom_qs = list(queries or [])
+    if keywords_file and os.path.exists(keywords_file):
+        for ln in open(keywords_file, encoding="utf-8"):
+            s = ln.strip()
+            if s and not s.startswith("#"):
+                custom_qs.append(s)
+
+    # Load JSON preset if specified (either path or name inside presets/<name>.json)
+    if preset and preset.lower() != "vslg":
+        cand_paths = [preset, os.path.join(repo_root, "presets", preset), os.path.join(repo_root, "presets", f"{preset}.json")]
+        p_found = next((p for p in cand_paths if os.path.isfile(p)), "")
+        if not p_found:
+            raise FileNotFoundError(f"Preset not found: {preset}")
+        pdata = json.load(open(p_found, encoding="utf-8"))
+        t_prefix = sanitize_slug(prefix or pdata.get("prefix") or pdata.get("name") or "Topic")
+        t_out = output_dir or pdata.get("output_dir") or os.path.join(config.LOCAL_WORK_DIR, "outputs", t_prefix.lower())
+        ACTIVE_TOPIC.update({
+            "name": pdata.get("name", t_prefix.lower()),
+            "prefix": t_prefix,
+            "default_slug": sanitize_slug(pdata.get("default_slug") or t_prefix),
+            "output_dir": t_out,
+            "csv_path": os.path.join(t_out, f"_DANH_SACH_VIDEO_{t_prefix.upper()}.csv"),
+            "vertical_only": not allow_horizontal and bool(pdata.get("vertical_only", True)),
+            "queries": custom_qs or list(pdata.get("queries") or []),
+            "core_terms": list(pdata.get("must_contain_core") or custom_qs),
+            "action_terms": list(pdata.get("must_contain_action") or []),
+            "bad_terms": list(pdata.get("exclude_terms") or ["电视剧", "电影", "综艺", "MV"]),
+        })
+    elif custom_qs or (prefix and prefix.upper() != "VSLG"):
+        t_prefix = sanitize_slug(prefix or "CNVideo")
+        t_out = output_dir or os.path.join(config.LOCAL_WORK_DIR, "outputs", t_prefix.lower())
+        qs_final = custom_qs or list(MASSIVE_CN_VSLG_QUERIES)
+        core_final = [x.strip() for x in must_contain.split(",") if x.strip()] if must_contain else list(qs_final)
+        ACTIVE_TOPIC.update({
+            "name": t_prefix.lower(),
+            "prefix": t_prefix,
+            "default_slug": t_prefix,
+            "output_dir": t_out,
+            "csv_path": os.path.join(t_out, f"_DANH_SACH_VIDEO_{t_prefix.upper()}.csv"),
+            "vertical_only": not allow_horizontal,
+            "queries": qs_final,
+            "core_terms": core_final,
+            "action_terms": [],
+            "bad_terms": ["电视剧", "电影", "综艺", "MV"],
+        })
+    else:
+        if output_dir:
+            ACTIVE_TOPIC["output_dir"] = output_dir
+            ACTIVE_TOPIC["csv_path"] = os.path.join(output_dir, "_DANH_SACH_VIDEO_VSLG_KHUNG_DOC_TIKTOK.csv")
+        ACTIVE_TOPIC["vertical_only"] = not allow_horizontal
+
+    if must_contain:
+        ACTIVE_TOPIC["core_terms"] = [x.strip() for x in must_contain.split(",") if x.strip()]
+    if exclude:
+        ACTIVE_TOPIC["bad_terms"] = list(set(ACTIVE_TOPIC["bad_terms"] + [x.strip() for x in exclude.split(",") if x.strip()]))
+
+
+def is_topic_relevant(title: str, snippet: str = "", platform: str = "", query: str = "") -> bool:
     txt = f"{title} {snippet}".strip()
     if not txt:
         return platform in ("kuaishou", "weibo", "weishi")
-    for b in STRICT_BAD_TERMS:
-        if b in txt:
+    for b in ACTIVE_TOPIC["bad_terms"]:
+        if b and b in txt:
             return False
     if platform in ("kuaishou", "weibo", "weishi") and len(txt) < 12:
         return True
-    has_core = any(w in txt for w in STRICT_WASHER_CORE)
-    has_act = any(a in txt for a in STRICT_CLEANING_ACTION)
+    cores = ACTIVE_TOPIC["core_terms"]
+    acts = ACTIVE_TOPIC["action_terms"]
+    has_core = (not cores) or any(w in txt for w in cores)
+    has_act = (not acts) or any(a in txt for a in acts)
     return has_core and has_act
+
+
+def is_strict_vslg_relevant(title: str, snippet: str = "", platform: str = "", query: str = "") -> bool:
+    return is_topic_relevant(title, snippet, platform, query)
 
 
 def probe_video_vertical(filepath: str) -> dict | None:
@@ -734,7 +824,7 @@ def download_cn_candidate(cand: dict, staging_dir: str) -> dict | None:
                 return None
 
         meta = probe_video_vertical(tmp_mp4)
-        if not meta or not meta["is_vertical"] or meta["duration"] < 4.5 or meta["duration"] > 300.0:
+        if not meta or (ACTIVE_TOPIC["vertical_only"] and not meta["is_vertical"]) or meta["duration"] < 4.5 or meta["duration"] > 300.0:
             if os.path.exists(tmp_mp4):
                 os.remove(tmp_mp4)
             return None
@@ -786,15 +876,20 @@ def run_massive_vertical_campaign(
     seeds_only: bool = False,
 ):
     t0 = time.time()
-    os.makedirs(VERT_OUTPUT_DIR, exist_ok=True)
+    out_dir = ACTIVE_TOPIC["output_dir"]
+    csv_path = ACTIVE_TOPIC["csv_path"]
+    queries_list = ACTIVE_TOPIC["queries"]
+    t_prefix = ACTIVE_TOPIC["prefix"]
+    t_def_slug = ACTIVE_TOPIC["default_slug"]
+    os.makedirs(out_dir, exist_ok=True)
     os.makedirs(FAST_SSD_STAGING, exist_ok=True)
 
-    dedup = DedupManager(config.DRIVE_PROJECT_ROOT, config.HISTORY_PATH)
+    dedup = DedupManager(config.DRIVE_PROJECT_ROOT if ACTIVE_TOPIC["name"] == "vslg" else out_dir, config.HISTORY_PATH)
     merged_b = sync_booster_records(dedup)
-    existing_files = set(os.listdir(VERT_OUTPUT_DIR)) if os.path.exists(VERT_OUTPUT_DIR) else set()
+    existing_files = set(os.listdir(out_dir)) if os.path.exists(out_dir) else set()
     existing_count = len([f for f in existing_files if f.lower().endswith(".mp4")])
     print(
-        f"[Init] Vertical Folder has {existing_count} vertical 9:16 MP4s (synced {merged_b} booster records). "
+        f"[Init | Topic={ACTIVE_TOPIC['name']} | Prefix={t_prefix}] Output='{out_dir}' has {existing_count} MP4s (synced {merged_b} extra records). "
         f"Dedup URLs={len(dedup.known_urls)}, VIDs={len(dedup.known_vids)}, PlatformIDs={len(dedup.known_platform_ids)}",
         flush=True,
     )
@@ -829,7 +924,7 @@ def run_massive_vertical_campaign(
                 pool_by_pf[pf].setdefault(iid, c)
 
         # 2. Bilibili Direct API (via curl_cffi Chrome TLS!) + Vertical Dimension Pre-Check
-        bili_q_list = MASSIVE_CN_VSLG_QUERIES[90:] + MASSIVE_CN_VSLG_QUERIES[:60]
+        bili_q_list = (queries_list[90:] + queries_list[:60]) if len(queries_list) > 90 else list(queries_list)
         bili_verts = discover_bilibili_vertical(
             bili_q_list,
             dedup=dedup,
@@ -843,20 +938,20 @@ def run_massive_vertical_campaign(
                 pool_by_pf["bilibili"].setdefault(c["item_id"], c)
 
         # 3. Baidu Haokan Direct API
-        for c in discover_haokan_api(MASSIVE_CN_VSLG_QUERIES):
+        for c in discover_haokan_api(queries_list):
             if not dedup.is_duplicate_candidate(c["url"], "haokan", c["item_id"]):
                 pool_by_pf["haokan"].setdefault(c["item_id"], c)
 
         # 4. Yahoo Multi-Platform Discovery across all Chinese portals
         yahoo_pfs = ["douyin", "xiaohongshu", "weibo", "ixigua", "haokan", "acfun", "zhihu"]
-        y_found = discover_yahoo_multi_cn(MASSIVE_CN_VSLG_QUERIES, yahoo_pfs, page_start=page_start, pages_dy=3, pages_other=2)
+        y_found = discover_yahoo_multi_cn(queries_list, yahoo_pfs, page_start=page_start, pages_dy=3, pages_other=2)
         for pf, clist in y_found.items():
             for c in clist:
                 if not dedup.is_duplicate_candidate(c["url"], pf, c["item_id"]) and not any(c["item_id"][-12:] in fn for fn in existing_files):
                     pool_by_pf[pf].setdefault(c["item_id"], c)
 
         # 5. Mainland Baidu Mobile + 360 Search Discovery
-        mb_found = discover_mbaidu_and_360_cn(MASSIVE_CN_VSLG_QUERIES, platforms)
+        mb_found = discover_mbaidu_and_360_cn(queries_list, platforms)
         for pf, clist in mb_found.items():
             for c in clist:
                 if not dedup.is_duplicate_candidate(c["url"], pf, c["item_id"]) and not any(c["item_id"][-12:] in fn for fn in existing_files):
@@ -933,21 +1028,23 @@ def run_massive_vertical_campaign(
                 pf = res["platform"]
                 pf_disp = PF_DISPLAY.get(pf, pf.capitalize())
                 short_id = re.sub(r"[^A-Za-z0-9]", "", res["item_id"])[-12:]
-                vcand = VideoCandidate(pf, res["item_id"], res["url"], res["title"], "", "General_VSLG", res["query"])
+                vcand = VideoCandidate(pf, res["item_id"], res["url"], res["title"], "", ACTIVE_TOPIC["name"], res["query"])
                 dmed = DownloadedMedia(vcand, res["local_path"], res["title"], res["duration"], res["width"], res["height"], res["douyin_vid"])
-                heur = analyze_heuristic(dmed, "")
-                fname = f"VSLG_Doc9x16_{sanitize_slug(heur.vn_slug)}_{pf_disp}_{short_id}.mp4"
-                dest_path = os.path.join(VERT_OUTPUT_DIR, fname)
+                heur = analyze_heuristic(dmed, "", default_slug=t_def_slug)
+                orient_tag = "Doc9x16_" if res["height"] > res["width"] else "Ngang_"
+                fname = f"{t_prefix}_{orient_tag}{sanitize_slug(heur.vn_slug, t_def_slug)}_{pf_disp}_{short_id}.mp4"
+                dest_path = os.path.join(out_dir, fname)
                 if os.path.exists(dest_path):
                     base, ext = os.path.splitext(fname)
                     fname = f"{base}_{uuid.uuid4().hex[:4]}{ext}"
-                    dest_path = os.path.join(VERT_OUTPUT_DIR, fname)
+                    dest_path = os.path.join(out_dir, fname)
 
                 shutil.move(res["local_path"], dest_path)
                 saved_new += 1
                 saved_by_pf[pf] += 1
 
                 rec = {
+                    "topic": ACTIVE_TOPIC["name"],
                     "filename": fname,
                     "saved_path": dest_path,
                     "platform": pf,
@@ -956,7 +1053,7 @@ def run_massive_vertical_campaign(
                     "title": res["title"],
                     "duration_sec": res["duration"],
                     "resolution": f"{res['width']}x{res['height']}",
-                    "is_vertical": True,
+                    "is_vertical": res["height"] > res["width"],
                     "summary_vi": f"[{res['width']}x{res['height']}, {res['duration']}s] {res['title'][:150]}",
                     "douyin_vid": res["douyin_vid"],
                     "md5": md5_v,
@@ -969,27 +1066,46 @@ def run_massive_vertical_campaign(
                         flush=True,
                     )
                 if saved_new % 25 == 0:
-                    rebuild_vertical_csv(VERT_OUTPUT_DIR, VERT_CSV_PATH, dedup.history_records)
+                    rebuild_vertical_csv(out_dir, csv_path, dedup.history_records)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
     # Final CSV sync & staging cleanup
-    total_csv_rows = rebuild_vertical_csv(VERT_OUTPUT_DIR, VERT_CSV_PATH, dedup.history_records)
+    total_csv_rows = rebuild_vertical_csv(out_dir, csv_path, dedup.history_records)
     shutil.rmtree(FAST_SSD_STAGING, ignore_errors=True)
     print(
-        f"\n[CAMPAIGN WAVE COMPLETE in {time.time()-t0:.1f}s] Added +{saved_new} new vertical videos ({dict(saved_by_pf)}) -> Folder Total = {total_csv_rows} vertical 9:16 MP4s!",
+        f"\n[CAMPAIGN WAVE COMPLETE in {time.time()-t0:.1f}s] Added +{saved_new} new videos ({dict(saved_by_pf)}) -> Folder Total = {total_csv_rows} MP4s in '{out_dir}'!",
         flush=True,
     )
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--max-new", type=int, default=350)
-    ap.add_argument("--urls-file", default="")
+    ap = argparse.ArgumentParser(description="Multi-Platform Chinese Short-Video AI Crawler (Any Topic/Product)")
+    ap.add_argument("--preset", default="", help="Topic preset name or JSON path (e.g. 'vslg' or 'presets/template_topic.json')")
+    ap.add_argument("--query", action="append", help="Chinese search keyword(s) for any new topic/product (repeatable)")
+    ap.add_argument("--keywords-file", default="", help="Text file of Chinese search keywords (one per line)")
+    ap.add_argument("--must-contain", default="", help="Comma-separated core Chinese keywords required in video title")
+    ap.add_argument("--exclude", default="", help="Comma-separated negative keywords to exclude")
+    ap.add_argument("--output-dir", default="", help="Target folder to save downloaded MP4s and CSV manifest")
+    ap.add_argument("--prefix", default="", help="Filename prefix for the topic (e.g. 'TayDauMo', 'DoGiaDung', 'MyPham')")
+    ap.add_argument("--allow-horizontal", action="store_true", help="Also allow 16:9 horizontal videos (default: vertical 9:16 only)")
+    ap.add_argument("--max-new", type=int, default=350, help="Max new videos to download in this run")
+    ap.add_argument("--urls-file", default="", help="Optional text file of direct Douyin/Xiaohongshu/CN URLs")
     ap.add_argument("--scratch-root", default="")
-    ap.add_argument("--page-start", type=int, default=1)
-    ap.add_argument("--seeds-only", action="store_true")
+    ap.add_argument("--page-start", type=int, default=1, help="Search pagination start page (1, 2, 3...)")
+    ap.add_argument("--seeds-only", action="store_true", help="Only download URLs from --urls-file without running web search")
     args = ap.parse_args()
+
+    configure_topic_profile(
+        preset=args.preset,
+        queries=args.query,
+        keywords_file=args.keywords_file,
+        must_contain=args.must_contain,
+        exclude=args.exclude,
+        output_dir=args.output_dir,
+        prefix=args.prefix,
+        allow_horizontal=args.allow_horizontal,
+    )
     run_massive_vertical_campaign(
         max_new_videos=args.max_new,
         extra_urls_file=args.urls_file,

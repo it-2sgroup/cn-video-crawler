@@ -1,0 +1,1006 @@
+"""Industrial-Scale Multi-Platform Chinese Vertical-Only (9:16 TikTok-Ready, Zero YouTube) VSLG Video Crawler.
+
+Supported Chinese Platforms (100% Portrait height > width enforced, 0% YouTube):
+  1. Douyin (抖音)
+  2. Xiaohongshu / RedNote (小红书)
+  3. Bilibili Vertical Shorts (哔哩哔哩竖屏短视频 - pre-filtered via dimension API with curl_cffi Chrome TLS!)
+  4. Kuaishou (快手)
+  5. Baidu Haokan (百度好看视频)
+  6. Ixigua (西瓜视频)
+  7. Weibo Video (微博视频)
+  8. Zhihu Zvideo (知乎视频)
+  9. AcFun (A站)
+  10. Tencent Weishi / Pipixia (微视 / 皮皮虾)
+"""
+import argparse
+import concurrent.futures
+import csv
+import glob
+import html
+import json
+import logging
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import uuid
+from collections import defaultdict
+
+logging.getLogger("primp").setLevel(logging.WARNING)
+logging.getLogger("ddgs").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+if __package__ is None or __package__ == "":
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import requests
+import yt_dlp
+from curl_cffi import requests as creq
+from ddgs import DDGS
+from videodl.modules.common import CommonVideoClientBuilder
+from videodl.modules.sources.weibo import WeiboVideoClient
+from videodl.modules.sources.zhihu import ZhihuVideoClient
+from videodl.modules.sources.acfun import AcFunVideoClient
+from videodl.modules.sources.haokan import HaokanVideoClient
+
+from vslg_ai_crawler import config
+from vslg_ai_crawler.dedup import DedupManager
+from vslg_ai_crawler.analyzer import analyze_heuristic, sanitize_slug
+from vslg_ai_crawler.discovery import VideoCandidate
+from vslg_ai_crawler.downloader import DownloadedMedia, stream_download_file, VID_TAG_RE
+
+DRIVE_PARENT = r"G:\My Drive\1. VỆ SINH LỒNG GIẶT - SAIZA\3. Voice Viral - VSLG"
+VERT_OUTPUT_DIR = os.path.join(DRIVE_PARENT, "02_ChienDich_VSLG_KhungDoc_TikTok_DaNenTang_TQ")
+VERT_CSV_PATH = os.path.join(VERT_OUTPUT_DIR, "_DANH_SACH_VIDEO_VSLG_KHUNG_DOC_TIKTOK.csv")
+FAST_SSD_STAGING = os.path.join(config.LOCAL_WORK_DIR, "staging_vertical")
+BOOSTER_LOG_JSON = os.path.join(config.LOCAL_WORK_DIR, "booster_saved_records.json")
+
+# Comprehensive 175+ Chinese Washing-Machine Cleaning & Tub-Cleaner Keyword Matrix
+MASSIVE_CN_VSLG_QUERIES = [
+    # 1. Core Tub-Cleaner Products & Chemical Formats
+    "洗衣机槽清洁剂", "洗衣机清洁剂", "洗衣机清洗剂", "洗衣机除垢剂", "洗衣机消毒液",
+    "洗衣机除菌液", "洗衣机槽养护液", "洗衣机泡腾片", "洗衣机清洁片", "洗衣机清洁凝珠",
+    "洗衣机爆氧粉", "洗衣机活氧粉", "过碳酸钠洗洗衣机", "爆炸盐洗洗衣机", "氧净洗洗衣机",
+    "柠檬酸清洗洗衣机", "草酸清洗洗衣机", "白醋小苏打清洗洗衣机", "洗衣机内桶净", "洗衣机内筒净",
+    "洗衣机洁桶剂", "洗衣机去污粉", "洗衣机除霉啫喱", "洗衣机槽清洗粉",
+    # 2. Top Chinese Brands (Wave 1)
+    "沫檬洗衣机清洁剂", "沫檬洗衣机除菌液", "沐檬洗衣机清洗剂", "老管家洗衣机槽清洁剂", "老管家洗衣机消毒液",
+    "水卫仕洗衣机清洁剂", "水卫士洗衣机清洁剂", "活力28洗衣机内筒净", "活力28洗衣机清洁剂", "滴露洗衣机除菌液",
+    "威猛先生洗衣机清洁剂", "绿伞洗衣机槽清洁剂", "立白洗衣机槽清洁剂", "净安洗衣机槽清洁剂", "兔之力洗衣机清洁剂",
+    "优洁士洗衣机清洁剂", "菲碧清洗衣机清洁剂", "妙管家洗衣机清洁剂", "小林制药洗衣机槽", "花王洗衣机槽清洁剂",
+    "威涤霸洗衣机除垢", "小仓熊洗衣机清洁剂", "洁道洗衣机清洁剂", "好爸爸洗衣机清洁", "蓝月亮洗衣机清洁剂",
+    # 3. Viral Sludge / Black Water / Before-After Visual Hooks
+    "洗衣机洗出黑水", "洗衣机泡出黑水", "洗衣机洗出紫菜", "洗衣机洗出海苔", "洗衣机洗出脏东西",
+    "洗衣机泡出脏东西", "洗衣机洗出海带汤", "洗衣机排污口脏水", "洗衣机排水管排出黑水", "三年没洗的洗衣机",
+    "半年没洗的洗衣机有多脏", "洗衣机内筒污垢", "洗衣机内桶泥垢", "洗衣机水垢清除", "滚筒洗衣机胶圈黑霉",
+    "滚筒洗衣机胶圈除霉", "波轮洗衣机过滤网清洗", "波轮洗衣机底座有多脏", "洗衣机三脚架水垢", "洗衣机拆洗前后对比",
+    "洗衣机夹层有多脏", "洗衣机洗完衣服有黑渣", "洗衣机洗衣服粘毛黑点",
+    # 4. Immersive / Rental / Dorm / Tutorials / Experiments / Disassembly
+    "沉浸式洗洗衣机", "沉浸式清洁洗衣机", "沉浸式清洗洗衣机", "沉浸式拆洗洗衣机", "出租屋洗衣机清洁",
+    "租房洗衣机清洗", "宿舍洗衣机清洗", "宿舍公用洗衣机清洁", "波轮洗衣机深度清洁", "滚筒洗衣机深度清洁",
+    "清洗波轮洗衣机全过程", "清洗滚筒洗衣机全过程", "波轮洗衣机清洗教程", "滚筒洗衣机清洁教程", "拆洗洗衣机内筒",
+    "家政小哥清洗洗衣机", "家电清洗洗衣机", "上门清洗洗衣机", "洗衣机桶自洁正确方法", "洗衣机筒自洁怎么用",
+    "洗衣机清洁剂测评", "洗衣机槽清洁剂实测", "洗衣机清洁剂实验", "洗衣机内筒浸泡除垢", "洗衣机大扫除",
+    "洗衣机发臭怎么清洗", "洗衣机异味怎么除", "免拆清洗洗衣机妙招", "小区清洗洗衣机", "波轮洗衣机免拆清洗",
+    # 5. Wave 2 Expansion — Washer Brands & Machine Subtypes
+    "海尔洗衣机清洗", "小天鹅洗衣机清洗", "美的洗衣机清洗", "松下洗衣机清洗", "西门子洗衣机清洗",
+    "LG洗衣机清洗", "博世洗衣机清洗", "统帅洗衣机清洗", "海信洗衣机清洗", "三洋洗衣机清洗",
+    "TCL洗衣机清洗", "荣事达洗衣机清洗", "威力洗衣机清洗", "志高洗衣机清洗", "婴儿洗衣机清洗",
+    "儿童洗衣机清洗", "壁挂洗衣机清洗", "双缸洗衣机清洗", "半自动洗衣机清洗", "老式洗衣机清洗",
+    "二手洗衣机清洗", "酒店洗衣机清洗", "洗烘一体机清洗", "波轮洗衣机拆洗", "滚筒洗衣机拆洗",
+    "波轮洗衣机底盘清洗", "洗衣机波轮盘怎么拆洗",
+    # 6. Wave 2 Expansion — Extra Cleaner Brands & Formats
+    "洗衣机槽清洗剂", "洗衣机清洁块", "洗衣机消毒片", "洗衣机除垢粉", "洗衣机除霉剂",
+    "洗衣机杀菌液", "洗衣机清洗粉", "洗衣机清洗块", "洗衣机槽泡腾片", "洗衣机内桶清洁剂",
+    "植护洗衣机槽清洁剂", "超能洗衣机槽清洁剂", "雕牌洗衣机槽清洁剂", "白猫洗衣机槽清洁剂", "奥妙洗衣机清洁剂",
+    "斧头牌洗衣机清洁剂", "网易严选洗衣机清洁", "京东京造洗衣机清洁", "蔬果园洗衣机清洁剂", "简境洗衣机槽清洁剂",
+    "妇炎洁洗衣机清洁剂", "仁和洗衣机槽清洁剂", "南极人洗衣机槽清洁剂", "日本洗衣机槽清洁剂", "德国洗衣机槽清洁剂",
+    # 7. Wave 2 Expansion — Specific Grime, Odors, Parts & Dunking Hooks
+    "洗衣机除霉", "洗衣机臭味", "洗衣机黑垢", "洗衣机黑泥", "洗衣机霉斑",
+    "洗衣机水垢", "洗衣机脏水", "洗衣机污渍", "洗衣机细菌", "洗衣机螨虫",
+    "洗衣机洗衣服有异味", "洗衣机洗完衣服有絮状物", "洗衣机洗出褐色碎片", "洗衣机过滤盒清洗", "洗衣机集屑网清洗",
+    "滚筒洗衣机排污口怎么打开", "滚筒洗衣机右下角小门清理", "洗衣机料盒清洗", "洗衣机投放盒发霉清洗", "浸泡洗衣机内筒",
+    "泡澡桶洗洗衣机", "水桶泡洗衣机内筒", "高压水枪洗洗衣机", "蒸汽清洗洗衣机",
+]
+
+STRICT_WASHER_CORE = [
+    "洗衣机", "洗衣槽", "内筒", "内桶", "内胆", "洁桶", "桶自洁", "筒自洁", "槽清洁", "槽清洗", "槽养护", "波轮", "滚筒"
+]
+
+STRICT_CLEANING_ACTION = [
+    "洗", "清", "洁", "垢", "污", "脏", "泡", "浸", "霉", "菌", "除", "粉", "剂", "液", "片", "凝珠", "块",
+    "过碳酸钠", "爆炸盐", "氧净", "柠檬酸", "草酸", "黑水", "黑渣", "紫菜", "海苔", "拆", "臭", "味",
+]
+
+STRICT_BAD_TERMS = [
+    "怎么选", "选购", "买哪款", "推荐榜", "推荐清单", "双十一", "618推荐", "国补", "分区洗衣机",
+    "迷你洗衣机真实测评", "迷你洗衣机推荐", "安装保姆级", "安装教程", "衣柜", "烤箱", "蒸烤",
+    "扫地机", "洗碗机", "热水器", "空调", "冰箱", "不脱水", "不进水", "不转", "故障代码",
+    "换轴承", "换离合器", "换电脑板", "锅底", "黑锅", "焦垢", "羽绒服", "油烟机", "马桶",
+    "管道疏通", "拖地", "地板清洁", "电视剧", "电影", "综艺", "MV", "新闻", "三立", "東森",
+]
+
+CN_SITE_PATTERNS = {
+    "douyin": (
+        "site:douyin.com/video",
+        re.compile(r"https?://(?:www\.|m\.)?(?:douyin|iesdouyin)\.com/(?:share/)?video/(\d{15,21})", re.I),
+        "https://www.douyin.com/video/{id}",
+    ),
+    "xiaohongshu": (
+        "site:xiaohongshu.com",
+        re.compile(r"https?://(?:[a-z0-9-]+\.)?(?:xiaohongshu|rednote)\.com/(?:explore/|discovery/item/)([0-9a-f]{8}00000000[0-9a-f]{8})", re.I),
+        "https://www.xiaohongshu.com/explore/{id}",
+    ),
+    "kuaishou": (
+        "site:kuaishou.com/short-video",
+        re.compile(r"https?://(?:www\.)?kuaishou\.com/short-video/([A-Za-z0-9_-]{10,32})"),
+        "https://www.kuaishou.com/short-video/{id}",
+    ),
+    "haokan": (
+        "site:haokan.baidu.com",
+        re.compile(r"https?://(?:www\.)?haokan\.baidu\.com/v(?:/|\?(?:[^\s\"'<>]*&)?vid=)(\d{12,24})"),
+        "https://haokan.baidu.com/v?vid={id}",
+    ),
+    "ixigua": (
+        "site:ixigua.com",
+        re.compile(r"https?://(?:www\.|m\.)?ixigua\.com/(?:video/)?(\d{15,22})(?:[/?#]|$)"),
+        "https://www.ixigua.com/{id}",
+    ),
+    "weibo": (
+        "site:weibo.com/tv/show",
+        re.compile(r"(1034:\d{12,24})"),
+        "https://weibo.com/tv/show/{id}",
+    ),
+    "zhihu": (
+        "site:zhihu.com/zvideo",
+        re.compile(r"https?://(?:www\.)?zhihu\.com/zvideo/(\d{12,24})"),
+        "https://www.zhihu.com/zvideo/{id}",
+    ),
+    "acfun": (
+        "site:acfun.cn/v",
+        re.compile(r"https?://(?:www\.)?acfun\.cn/v/(ac\d+)"),
+        "https://www.acfun.cn/v/{id}",
+    ),
+    "weishi": (
+        "site:weishi.qq.com",
+        re.compile(r"https?://isee\.weishi\.qq\.com/ws/app-pages/share/index\.html\?[^\s\"'<>]*id=([A-Za-z0-9_-]{10,28})"),
+        "https://isee.weishi.qq.com/ws/app-pages/share/index.html?id={id}",
+    ),
+}
+
+PF_DISPLAY = {
+    "douyin": "Douyin",
+    "xiaohongshu": "Xiaohongshu",
+    "bilibili": "Bilibili",
+    "kuaishou": "Kuaishou",
+    "haokan": "Haokan",
+    "ixigua": "Ixigua",
+    "weibo": "Weibo",
+    "zhihu": "Zhihu",
+    "acfun": "AcFun",
+    "weishi": "Weishi",
+    "tiktok": "TikTok",
+}
+
+
+def strip_html(text: str) -> str:
+    if not text:
+        return ""
+    return html.unescape(re.sub(r"<[^>]+>", "", text)).strip()
+
+
+def is_strict_vslg_relevant(title: str, snippet: str = "", platform: str = "", query: str = "") -> bool:
+    txt = f"{title} {snippet}".strip()
+    if not txt:
+        return platform in ("kuaishou", "weibo", "weishi")
+    for b in STRICT_BAD_TERMS:
+        if b in txt:
+            return False
+    if platform in ("kuaishou", "weibo", "weishi") and len(txt) < 12:
+        return True
+    has_core = any(w in txt for w in STRICT_WASHER_CORE)
+    has_act = any(a in txt for a in STRICT_CLEANING_ACTION)
+    return has_core and has_act
+
+
+def probe_video_vertical(filepath: str) -> dict | None:
+    if not os.path.exists(filepath) or os.path.getsize(filepath) < 60_000:
+        return None
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", filepath],
+            capture_output=True, text=True, timeout=14
+        )
+        if proc.returncode != 0:
+            return None
+        info = json.loads(proc.stdout)
+        streams = info.get("streams", [])
+        vstreams = [s for s in streams if s.get("codec_type") == "video"]
+        astreams = [s for s in streams if s.get("codec_type") == "audio"]
+        if not vstreams:
+            return None
+        vs = vstreams[0]
+        w = int(vs.get("width") or 0)
+        h = int(vs.get("height") or 0)
+        rot = 0
+        tags = vs.get("tags") or {}
+        if "rotate" in tags:
+            try:
+                rot = abs(int(tags["rotate"])) % 360
+            except Exception:
+                pass
+        for sd in (vs.get("side_data_list") or []):
+            if "rotation" in sd:
+                try:
+                    rot = abs(int(float(sd["rotation"]))) % 360
+                except Exception:
+                    pass
+        if rot in (90, 270):
+            w, h = h, w
+        fmt = info.get("format", {})
+        dur = float(fmt.get("duration") or vs.get("duration") or 0.0)
+        comment = ((fmt.get("tags") or {}).get("comment") or "")
+        m_vid = VID_TAG_RE.search(comment)
+        douyin_vid = m_vid.group(1).lower() if m_vid else ""
+        # STRICT VERTICAL CHECK: portrait height > width with >= 1.12 aspect ratio (rejects 16:9, 4:3, and 1:1!)
+        is_vert = (w > 0) and (h > w) and ((h / float(w)) >= 1.12)
+        return {
+            "width": w,
+            "height": h,
+            "duration": round(dur, 1),
+            "has_audio": len(astreams) > 0,
+            "douyin_vid": douyin_vid,
+            "is_vertical": is_vert,
+        }
+    except Exception:
+        return None
+
+
+def sync_booster_records(dedup: DedupManager):
+    """Merge any records saved by bili_weibo_haokan_vertical_booster.py into crawl_history.json."""
+    if not os.path.exists(BOOSTER_LOG_JSON):
+        return 0
+    merged = 0
+    try:
+        recs = json.load(open(BOOSTER_LOG_JSON, encoding="utf-8"))
+        known_fns = {r.get("filename") for r in dedup.history_records if r.get("filename")}
+        for r in recs:
+            fn = r.get("filename")
+            if fn and fn not in known_fns:
+                dedup.register(r)
+                known_fns.add(fn)
+                merged += 1
+    except Exception:
+        pass
+    return merged
+
+
+def rebuild_vertical_csv(vert_dir: str, csv_path: str, history_records: list):
+    by_fn = {r.get("filename"): r for r in history_records if r.get("filename")}
+    mp4s = sorted([f for f in os.listdir(vert_dir) if f.lower().endswith(".mp4")])
+    rows = []
+    for idx, fn in enumerate(mp4s, 1):
+        fp = os.path.join(vert_dir, fn)
+        sz_mb = f"{round(os.path.getsize(fp) / 1048576.0, 2)} MB"
+        rec = by_fn.get(fn, {})
+        pf_raw = rec.get("platform", "")
+        if not pf_raw:
+            for k, disp in PF_DISPLAY.items():
+                if f"_{disp}_" in fn:
+                    pf_raw = k
+                    break
+        pf_disp = PF_DISPLAY.get(pf_raw.lower(), pf_raw.capitalize() or "Douyin")
+        res = rec.get("resolution", "Khung dọc 9:16")
+        dur = rec.get("duration_sec", "")
+        desc = rec.get("summary_vi") or rec.get("title") or fn
+        if res and str(res) not in desc:
+            desc = f"[{res}{f', {dur}s' if dur else ''}] {desc}"
+        url = rec.get("url", "")
+        cat = "Cảnh 1 - Hook nhúng lồng giặt (Khung dọc 9:16)" if fn.startswith("Canh1_") else "Video VSLG & Tẩy lồng giặt (Khung dọc 9:16 TikTok)"
+        rows.append([str(idx), fn, cat, pf_disp, sz_mb, desc[:240], url])
+
+    with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["STT", "Ten_File_Video", "Phan_Loai_Khung_Hinh", "Nen_Tang_TQ", "Dung_Luong", "Mo_Ta_Chi_Tiet", "Link_Goc"])
+        w.writerows(rows)
+    return len(rows)
+
+
+# ---------------- DISCOVERY WORKERS ----------------
+
+def discover_bilibili_vertical(
+    queries: list[str],
+    dedup: DedupManager,
+    existing_files: set[str],
+    page_start: int = 1,
+    pages_per_q: int = 2,
+    max_bvs_to_check: int = 500,
+) -> list[dict]:
+    """Search Bilibili via curl_cffi Chrome TLS (zero HTTP 412!) & pre-verify Portrait (height > width) via view API!"""
+    sess = creq.Session(impersonate="chrome")
+    try:
+        sess.get("https://www.bilibili.com/", timeout=10)
+    except Exception:
+        pass
+
+    raw_bvs = {}
+    for idx_q, q in enumerate(queries, 1):
+        for pg in range(page_start, page_start + pages_per_q):
+            time.sleep(random.uniform(0.22, 0.45))
+            try:
+                r = sess.get(
+                    "https://api.bilibili.com/x/web-interface/search/type",
+                    params={"search_type": "video", "keyword": q, "page": pg},
+                    headers={"Referer": "https://search.bilibili.com/"},
+                    timeout=10,
+                )
+                if r.status_code != 200:
+                    break
+                items = ((r.json().get("data") or {}).get("result")) or []
+                if not items:
+                    break
+                for it in items:
+                    bvid = it.get("bvid")
+                    if not bvid or f"bilibili:{bvid}" in dedup.known_platform_ids:
+                        continue
+                    if any(bvid in fn for fn in existing_files):
+                        continue
+                    title = strip_html(it.get("title") or "")
+                    desc = strip_html(it.get("description") or "")
+                    if not is_strict_vslg_relevant(title, desc, "bilibili"):
+                        continue
+                    raw_bvs.setdefault(bvid, {
+                        "platform": "bilibili",
+                        "item_id": bvid,
+                        "url": f"https://www.bilibili.com/video/{bvid}/",
+                        "title": title,
+                        "snippet": desc,
+                        "query": q,
+                    })
+            except Exception:
+                break
+        if idx_q % 20 == 0 or idx_q == len(queries):
+            print(f"    [Bilibili Search {idx_q}/{len(queries)}] Unseen washer BVs={len(raw_bvs)}", flush=True)
+        if len(raw_bvs) >= max_bvs_to_check + 120:
+            break
+
+    bv_list = list(raw_bvs.values())[:max_bvs_to_check]
+    print(f"  [Bilibili API] Pre-checking Portrait (height > width) on {len(bv_list)} unseen BVs via curl_cffi...", flush=True)
+
+    vert_bvs = []
+    for idx_b, cand in enumerate(bv_list, 1):
+        time.sleep(random.uniform(0.12, 0.24))
+        try:
+            vr = sess.get(f"https://api.bilibili.com/x/web-interface/view?bvid={cand['item_id']}", timeout=8)
+            if vr.status_code != 200:
+                continue
+            d = vr.json().get("data") or {}
+            dur = int(d.get("duration") or 0)
+            if dur < 5 or dur > 260:
+                continue
+            dim = d.get("dimension") or {}
+            w, h, rot = int(dim.get("width") or 0), int(dim.get("height") or 0), int(dim.get("rotate") or 0)
+            if rot in (1, 90, 270):
+                w, h = h, w
+            if w > 0 and h > w and (h / float(w)) >= 1.12:
+                cand["cid"] = d.get("cid")
+                cand["width_hint"] = w
+                cand["height_hint"] = h
+                cand["duration_hint"] = dur
+                vert_bvs.append(cand)
+        except Exception:
+            continue
+        if idx_b % 100 == 0:
+            print(f"    [Bilibili Dim Check {idx_b}/{len(bv_list)}] Confirmed vertical 9:16 BVs={len(vert_bvs)}", flush=True)
+
+    print(f"  [Bilibili Vertical Pre-Check] Confirmed {len(vert_bvs)} NATIVE VERTICAL 9:16 Bilibili videos!", flush=True)
+    return vert_bvs
+
+
+def discover_haokan_api(queries: list[str]) -> list[dict]:
+    """Query Baidu Haokan direct JSON search API for vertical short videos."""
+    out = {}
+    sess = creq.Session(impersonate="chrome")
+    for q in queries[:35]:
+        try:
+            r = sess.get(
+                "https://haokan.baidu.com/web/search/api",
+                params={"pn": 1, "rn": 20, "type": "video", "query": q},
+                timeout=8,
+            )
+            if r.status_code != 200:
+                continue
+            items = ((r.json().get("data") or {}).get("list")) or []
+            for it in items:
+                vid = str(it.get("vid") or "")
+                title = strip_html(it.get("title") or "")
+                if vid and is_strict_vslg_relevant(title, "", "haokan"):
+                    out.setdefault(vid, {
+                        "platform": "haokan",
+                        "item_id": vid,
+                        "url": f"https://haokan.baidu.com/v?vid={vid}",
+                        "title": title,
+                        "snippet": "",
+                        "query": q,
+                    })
+        except Exception:
+            continue
+    return list(out.values())
+
+
+def discover_yahoo_multi_cn(
+    queries: list[str],
+    platforms: list[str],
+    page_start: int = 1,
+    pages_dy: int = 3,
+    pages_other: int = 2,
+) -> dict[str, list[dict]]:
+    jobs = []
+    for idx, q in enumerate(queries):
+        for pf in platforms:
+            if pf not in CN_SITE_PATTERNS:
+                continue
+            if pf not in ("douyin", "xiaohongshu", "weibo") and idx >= 55:
+                continue
+            pgs = pages_dy if pf == "douyin" else pages_other
+            p_start = page_start if idx < 95 else 1  # Wave 2 queries (idx >= 95) start from page 1!
+            jobs.append((pf, q, p_start, pgs))
+
+    by_pf = defaultdict(dict)
+
+    def _worker(job):
+        pf, q, p_start, pgs = job
+        site_p, regex, tmpl = CN_SITE_PATTERNS[pf]
+        found = []
+        for pg in range(p_start, p_start + pgs):
+            time.sleep(random.uniform(0.12, 0.35))
+            try:
+                with DDGS(timeout=8) as d:
+                    res = list(d.text(f"{site_p} {q}", backend="yahoo", max_results=10, page=pg))
+                if not res:
+                    break
+                for r in res:
+                    href = r.get("href") or ""
+                    m = regex.search(href)
+                    if not m:
+                        continue
+                    iid = m.group(1)
+                    title = strip_html(r.get("title") or "")
+                    body = strip_html(r.get("body") or "")
+                    if pf != "xiaohongshu" and not is_strict_vslg_relevant(title, body, pf):
+                        continue
+                    found.append({
+                        "platform": pf,
+                        "item_id": iid,
+                        "url": tmpl.format(id=iid),
+                        "title": title,
+                        "snippet": body,
+                        "query": q,
+                    })
+            except Exception:
+                break
+        return found
+
+    print(f"  [Yahoo Multi-CN] Running {len(jobs)} search jobs across {platforms}...", flush=True)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+    try:
+        futs = [pool.submit(_worker, j) for j in jobs]
+        done_n = 0
+        for fut in concurrent.futures.as_completed(futs):
+            done_n += 1
+            try:
+                for c in fut.result():
+                    by_pf[c["platform"]].setdefault(c["item_id"], c)
+            except Exception:
+                pass
+            if done_n % 120 == 0 or done_n == len(jobs):
+                counts = {k: len(v) for k, v in by_pf.items()}
+                print(f"    [Yahoo {done_n}/{len(jobs)}] Discovered: {counts}", flush=True)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    return {k: list(v.values()) for k, v in by_pf.items()}
+
+
+def discover_mbaidu_and_360_cn(queries: list[str], platforms: list[str]) -> dict[str, list[dict]]:
+    """Query Mainland Baidu Mobile (m.baidu.com) & 360 Search (so.com) for historical mainland video IDs."""
+    by_pf = defaultdict(dict)
+    tasks = []
+    for q in queries[-55:]:
+        tasks.append(("mbaidu", "douyin", q))
+        tasks.append(("so360", "douyin", q))
+    for q in queries[-25:]:
+        for pf in ("weibo", "ixigua", "haokan", "acfun"):
+            if pf in platforms:
+                tasks.append(("so360", pf, q))
+
+    def _search_cn(job):
+        engine, pf, q = job
+        site_p, regex, tmpl = CN_SITE_PATTERNS[pf]
+        time.sleep(random.uniform(0.30, 0.70))
+        enc = urllib.parse.quote_plus(f"{site_p} {q}")
+        found = []
+        try:
+            url = f"https://m.baidu.com/s?word={enc}" if engine == "mbaidu" else f"https://www.so.com/s?q={enc}"
+            r = creq.get(url, impersonate="chrome", timeout=10)
+            if r.status_code != 200 or "百度安全验证" in r.text or "访问过于频繁" in r.text:
+                return found
+            txt = urllib.parse.unquote(html.unescape(r.text.replace("\\/", "/")))
+            for iid in set(regex.findall(txt)):
+                found.append({
+                    "platform": pf,
+                    "item_id": iid,
+                    "url": tmpl.format(id=iid),
+                    "title": "",
+                    "snippet": "",
+                    "query": q,
+                })
+        except Exception:
+            pass
+        return found
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+    try:
+        futs = [pool.submit(_search_cn, t) for t in tasks]
+        done_f, _ = concurrent.futures.wait(futs, timeout=95)
+        for fut in done_f:
+            try:
+                for c in fut.result():
+                    by_pf[c["platform"]].setdefault(c["item_id"], c)
+            except Exception:
+                pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    counts = {k: len(v) for k, v in by_pf.items()}
+    print(f"  [Mainland Baidu + 360 Search] Discovered: {counts}", flush=True)
+    return {k: list(v.values()) for k, v in by_pf.items()}
+
+
+# ---------------- DOWNLOAD WORKERS ----------------
+
+def download_bilibili_mp4(bvid: str, cid_hint: int | None, out_mp4: str, fallback_title: str) -> tuple[bool, str]:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Referer": "https://www.bilibili.com/",
+    }
+    try:
+        sess = creq.Session(impersonate="chrome")
+        cid = cid_hint
+        title = fallback_title
+        if not cid:
+            vr = sess.get(f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}", headers=headers, timeout=10).json()
+            if vr.get("code") != 0:
+                return False, ""
+            cid = vr["data"]["cid"]
+            title = vr["data"].get("title") or title
+        pr = sess.get(
+            f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=64&fnval=1&platform=html5&high_quality=1",
+            headers=headers,
+            timeout=12,
+        ).json()
+        durl = ((pr.get("data") or {}).get("durl")) or []
+        if not durl:
+            return False, title
+        mp4_u = durl[0]["url"]
+        if stream_download_file(mp4_u, out_mp4, headers=headers):
+            return True, title
+        return False, title
+    except Exception:
+        return False, ""
+
+
+def download_xhs_direct_token(raw_url: str, out_mp4: str, fallback_title: str) -> tuple[bool, str]:
+    """Direct unwatermarked __INITIAL_STATE__ stream extraction when xsec_token is present."""
+    if "xsec_token=" not in raw_url:
+        return False, fallback_title
+    try:
+        r = creq.get(raw_url, impersonate="chrome", timeout=12)
+        if r.status_code != 200:
+            return False, fallback_title
+        txt = r.text.replace("\\u002F", "/").replace("\\/", "/")
+        title = fallback_title
+        tm = re.search(r"<title>([^<]+)</title>", txt)
+        if tm:
+            tc = html.unescape(tm.group(1)).replace(" - 小红书", "").replace(" - rednote", "").strip()
+            if tc and tc not in ("小红书", "rednote"):
+                title = tc
+        dm = re.search(r'"desc"\s*:\s*"([^"]{2,300})"', txt)
+        if dm:
+            desc_clean = dm.group(1).encode("utf-8", "ignore").decode("utf-8", "ignore").replace("\\n", " ")
+            if desc_clean and desc_clean not in title:
+                title = f"{title} {desc_clean}".strip()
+        streams = []
+        for mu in re.findall(r'https?://sns-[A-Za-z0-9.-]+(?:xhscdn|rednotecdn)\.com/stream/[^\s"\'<>]+\.mp4(?:\?[^\s"\'<>]+)?', txt):
+            if "/1/10/19/" not in mu and "_19.mp4" not in mu and mu not in streams:
+                streams.append(mu)
+        for ok in re.findall(r'"originVideoKey"\s*:\s*"([^"]+)"', txt):
+            ou = f"https://sns-video-bd.xhscdn.com/{ok}"
+            if ou not in streams:
+                streams.append(ou)
+        for su in streams:
+            if stream_download_file(su, out_mp4):
+                return True, title
+        return False, title
+    except Exception:
+        return False, fallback_title
+
+
+def download_cn_candidate(cand: dict, staging_dir: str) -> dict | None:
+    pf = cand["platform"]
+    if pf in ("youtube", "youtube_shorts"):
+        return None  # HARD BLOCK ON YOUTUBE
+    iid = cand["item_id"]
+    uid = uuid.uuid4().hex[:7]
+    tmp_mp4 = os.path.join(staging_dir, f"{pf}_{re.sub(r'[^A-Za-z0-9_-]', '_', iid)}_{uid}.mp4")
+
+    try:
+        rtitle = cand.get("title") or ""
+        q_origin = cand.get("query", "")
+        raw_url = cand.get("raw_url") or cand["url"]
+
+        if pf == "bilibili":
+            ok, rtitle = download_bilibili_mp4(iid, cand.get("cid"), tmp_mp4, rtitle)
+            if not ok:
+                if os.path.exists(tmp_mp4):
+                    os.remove(tmp_mp4)
+                return None
+        elif pf == "zhihu":
+            ydl_opts = {
+                "outtmpl": tmp_mp4,
+                "format": "best[ext=mp4][height<=1920]/best",
+                "quiet": True,
+                "no_warnings": True,
+                "socket_timeout": 12,
+            }
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                inf = ydl.extract_info(cand["url"], download=False)
+                rtitle = (inf.get("title") or rtitle).strip()
+                if not is_strict_vslg_relevant(rtitle, cand.get("snippet", ""), pf, q_origin):
+                    return None
+                ydl.download([cand["url"]])
+        else:
+            dl_ok = False
+            if pf == "xiaohongshu" and "xsec_token=" in raw_url:
+                ok_tok, rtitle = download_xhs_direct_token(raw_url, tmp_mp4, rtitle)
+                if ok_tok and is_strict_vslg_relevant(rtitle, cand.get("snippet", ""), pf, q_origin):
+                    dl_ok = True
+                elif os.path.exists(tmp_mp4):
+                    os.remove(tmp_mp4)
+
+            if not dl_ok:
+                client_map = {
+                    "weibo": [CommonVideoClientBuilder.REGISTERED_MODULES.get("KedouVideoClient")],
+                    "haokan": [HaokanVideoClient, CommonVideoClientBuilder.REGISTERED_MODULES.get("KedouVideoClient")],
+                    "acfun": [CommonVideoClientBuilder.REGISTERED_MODULES.get("KedouVideoClient"), AcFunVideoClient],
+                }
+                clients = client_map.get(pf, [CommonVideoClientBuilder.REGISTERED_MODULES.get("KedouVideoClient")])
+                for cls in clients:
+                    if not cls:
+                        continue
+                    cl = cls(work_dir=staging_dir, disable_print=True, max_retries=1)
+                    parsed = cl.parsefromurl(cand["url"], request_overrides={"timeout": 10})
+                    if not parsed:
+                        continue
+                    v0 = parsed[0]
+                    dl_url = v0.get("download_url") or ""
+                    if v0.get("err_msg") or not dl_url:
+                        continue
+                    if pf == "xiaohongshu":
+                        if any(h in dl_url for h in ("ci.xiaohongshu.com", "sns-webpic", "sns-img")):
+                            return None
+                        if "/stream/1/10/19/" in dl_url or "_19.mp4" in dl_url:
+                            return None
+                    rtitle = (v0.get("title") or rtitle).strip()
+                    if not is_strict_vslg_relevant(rtitle, f"{cand.get('title','')} {cand.get('snippet','')}", pf, q_origin):
+                        return None
+
+                    hdrs = dict(v0.get("default_download_headers") or {})
+                    if pf == "weibo":
+                        hdrs.setdefault("Referer", "https://weibo.com/")
+                    elif pf == "haokan":
+                        hdrs.setdefault("Referer", "https://haokan.baidu.com/")
+                    elif pf == "kuaishou":
+                        hdrs.setdefault("Referer", "https://www.kuaishou.com/")
+                    urls_try = [dl_url]
+                    if "sns-video-v6.xhscdn.com" in dl_url:
+                        urls_try.append(dl_url.replace("sns-video-v6.xhscdn.com", "sns-video-bd.xhscdn.com"))
+                        urls_try.append(dl_url.replace("sns-video-v6.xhscdn.com", "sns-video-qc.xhscdn.com"))
+
+                    for ut in urls_try:
+                        if stream_download_file(ut, tmp_mp4, headers=hdrs, cookies=v0.get("default_download_cookies") or None):
+                            dl_ok = True
+                            break
+                    if dl_ok:
+                        meta_pre = probe_video_vertical(tmp_mp4)
+                        aud_u = v0.get("audio_download_url")
+                        if meta_pre and meta_pre["is_vertical"] and not meta_pre["has_audio"] and aud_u:
+                            aud_p = tmp_mp4 + ".mp3"
+                            if stream_download_file(aud_u, aud_p, headers=dict(v0.get("default_audio_download_headers") or {})):
+                                mux_p = tmp_mp4 + "_mux.mp4"
+                                subprocess.run(["ffmpeg", "-y", "-i", tmp_mp4, "-i", aud_p, "-c:v", "copy", "-c:a", "aac", "-shortest", mux_p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
+                                if os.path.exists(mux_p) and os.path.getsize(mux_p) > 60_000:
+                                    shutil.move(mux_p, tmp_mp4)
+                            if os.path.exists(aud_p):
+                                os.remove(aud_p)
+                        break
+            if not dl_ok:
+                if os.path.exists(tmp_mp4):
+                    os.remove(tmp_mp4)
+                return None
+
+        meta = probe_video_vertical(tmp_mp4)
+        if not meta or not meta["is_vertical"] or meta["duration"] < 4.5 or meta["duration"] > 300.0:
+            if os.path.exists(tmp_mp4):
+                os.remove(tmp_mp4)
+            return None
+
+        return {
+            "platform": pf,
+            "item_id": iid,
+            "url": cand["url"],
+            "title": rtitle or cand.get("title") or "",
+            "query": q_origin,
+            "local_path": tmp_mp4,
+            "width": meta["width"],
+            "height": meta["height"],
+            "duration": meta["duration"],
+            "douyin_vid": meta["douyin_vid"],
+        }
+    except Exception:
+        if os.path.exists(tmp_mp4):
+            try:
+                os.remove(tmp_mp4)
+            except OSError:
+                pass
+        return None
+
+
+def load_cached_scratch_candidates(scratch_root: str) -> list[dict]:
+    out = []
+    if not scratch_root or not os.path.exists(scratch_root):
+        return out
+    for p in glob.glob(os.path.join(scratch_root, "*", "candidates.json")):
+        try:
+            d = json.load(open(p, encoding="utf-8"))
+            if isinstance(d, dict):
+                for pf in ("douyin", "xiaohongshu"):
+                    for c in d.get(pf, []):
+                        if is_strict_vslg_relevant(c.get("title", ""), c.get("snippet", ""), pf):
+                            c["platform"] = pf
+                            out.append(c)
+        except Exception:
+            pass
+    return out
+
+
+def run_massive_vertical_campaign(
+    max_new_videos: int = 350,
+    extra_urls_file: str = "",
+    scratch_root: str = "",
+    page_start: int = 1,
+    seeds_only: bool = False,
+):
+    t0 = time.time()
+    os.makedirs(VERT_OUTPUT_DIR, exist_ok=True)
+    os.makedirs(FAST_SSD_STAGING, exist_ok=True)
+
+    dedup = DedupManager(config.DRIVE_PROJECT_ROOT, config.HISTORY_PATH)
+    merged_b = sync_booster_records(dedup)
+    existing_files = set(os.listdir(VERT_OUTPUT_DIR)) if os.path.exists(VERT_OUTPUT_DIR) else set()
+    existing_count = len([f for f in existing_files if f.lower().endswith(".mp4")])
+    print(
+        f"[Init] Vertical Folder has {existing_count} vertical 9:16 MP4s (synced {merged_b} booster records). "
+        f"Dedup URLs={len(dedup.known_urls)}, VIDs={len(dedup.known_vids)}, PlatformIDs={len(dedup.known_platform_ids)}",
+        flush=True,
+    )
+
+    platforms = ["douyin", "xiaohongshu", "bilibili", "kuaishou", "haokan", "ixigua", "weibo", "zhihu", "acfun", "weishi"]
+    pool_by_pf = defaultdict(dict)
+    priority_seeds = []
+
+    # 0. Load optional extra direct URLs file (e.g. from authenticated browser subagent!)
+    if extra_urls_file and os.path.exists(extra_urls_file):
+        for line in open(extra_urls_file, encoding="utf-8"):
+            u = line.strip()
+            if not u or u.startswith("#") or "youtube" in u.lower() or "youtu.be" in u.lower():
+                continue
+            for pf, (_, rgx, tmpl) in CN_SITE_PATTERNS.items():
+                m = rgx.search(u)
+                if m:
+                    iid = m.group(1)
+                    cu = tmpl.format(id=iid)
+                    if not dedup.is_duplicate_candidate(cu, pf, iid) and not any(iid[-12:] in fn for fn in existing_files):
+                        cand_obj = {"platform": pf, "item_id": iid, "url": cu, "raw_url": u, "title": "", "snippet": "", "query": "direct_seed"}
+                        pool_by_pf[pf][iid] = cand_obj
+                        priority_seeds.append(cand_obj)
+                    break
+        print(f"  [Seed URLs] Queued {len(priority_seeds)} fresh authenticated direct seed URLs!", flush=True)
+
+    if not seeds_only:
+        # 1. Load cached undownloaded candidates from scratch
+        for c in load_cached_scratch_candidates(scratch_root):
+            pf, iid, cu = c["platform"], c["item_id"], c["url"]
+            if not dedup.is_duplicate_candidate(cu, pf, iid):
+                pool_by_pf[pf].setdefault(iid, c)
+
+        # 2. Bilibili Direct API (via curl_cffi Chrome TLS!) + Vertical Dimension Pre-Check
+        bili_q_list = MASSIVE_CN_VSLG_QUERIES[90:] + MASSIVE_CN_VSLG_QUERIES[:60]
+        bili_verts = discover_bilibili_vertical(
+            bili_q_list,
+            dedup=dedup,
+            existing_files=existing_files,
+            page_start=page_start,
+            pages_per_q=2,
+            max_bvs_to_check=420,
+        )
+        for c in bili_verts:
+            if not dedup.is_duplicate_candidate(c["url"], "bilibili", c["item_id"]):
+                pool_by_pf["bilibili"].setdefault(c["item_id"], c)
+
+        # 3. Baidu Haokan Direct API
+        for c in discover_haokan_api(MASSIVE_CN_VSLG_QUERIES):
+            if not dedup.is_duplicate_candidate(c["url"], "haokan", c["item_id"]):
+                pool_by_pf["haokan"].setdefault(c["item_id"], c)
+
+        # 4. Yahoo Multi-Platform Discovery across all Chinese portals
+        yahoo_pfs = ["douyin", "xiaohongshu", "weibo", "ixigua", "haokan", "acfun", "zhihu"]
+        y_found = discover_yahoo_multi_cn(MASSIVE_CN_VSLG_QUERIES, yahoo_pfs, page_start=page_start, pages_dy=3, pages_other=2)
+        for pf, clist in y_found.items():
+            for c in clist:
+                if not dedup.is_duplicate_candidate(c["url"], pf, c["item_id"]) and not any(c["item_id"][-12:] in fn for fn in existing_files):
+                    pool_by_pf[pf].setdefault(c["item_id"], c)
+
+        # 5. Mainland Baidu Mobile + 360 Search Discovery
+        mb_found = discover_mbaidu_and_360_cn(MASSIVE_CN_VSLG_QUERIES, platforms)
+        for pf, clist in mb_found.items():
+            for c in clist:
+                if not dedup.is_duplicate_candidate(c["url"], pf, c["item_id"]) and not any(c["item_id"][-12:] in fn for fn in existing_files):
+                    pool_by_pf[pf].setdefault(c["item_id"], c)
+
+    print("\n[Discovery Summary — Brand-New Unseen Candidates by Chinese Platform]:", flush=True)
+    for pf in platforms:
+        print(f"  - {pf:12s}: {len(pool_by_pf[pf])} unseen candidates", flush=True)
+
+    # Interleave ALL candidates across platforms (4 Douyin : 3 Bilibili : 1 Xiaohongshu : 2 Weibo : 1 Ixigua/Haokan/AcFun/Zhihu)
+    lists_by_pf = {pf: list(pool_by_pf[pf].values()) for pf in platforms}
+    cursors = {pf: 0 for pf in platforms}
+    weights = [
+        ("douyin", 5),
+        ("bilibili", 3),
+        ("weibo", 2),
+        ("xiaohongshu", 1),
+        ("ixigua", 1),
+        ("haokan", 1),
+        ("acfun", 1),
+        ("zhihu", 1),
+        ("weishi", 1),
+    ]
+
+    queue = []
+    while True:
+        added_in_round = 0
+        for pf, w in weights:
+            lst = lists_by_pf[pf]
+            for _ in range(w):
+                if cursors[pf] < len(lst):
+                    queue.append(lst[cursors[pf]])
+                    cursors[pf] += 1
+                    added_in_round += 1
+        if added_in_round == 0:
+            break
+
+    print(f"[Download Engine] Total queued candidates={len(queue)} | Target new vertical videos={max_new_videos}\n", flush=True)
+
+    saved_new = 0
+    saved_by_pf = defaultdict(int)
+    q_idx = 0
+    batch_size = 24
+
+    while q_idx < len(queue) and saved_new < max_new_videos:
+        batch = queue[q_idx : q_idx + batch_size]
+        q_idx += batch_size
+
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+        try:
+            futs = [pool.submit(download_cn_candidate, c, FAST_SSD_STAGING) for c in batch]
+            done_f, _ = concurrent.futures.wait(futs, timeout=50)
+            for fut in done_f:
+                try:
+                    res = fut.result()
+                except Exception:
+                    continue
+                if not res or saved_new >= max_new_videos:
+                    if res and os.path.exists(res["local_path"]):
+                        try:
+                            os.remove(res["local_path"])
+                        except OSError:
+                            pass
+                    continue
+
+                is_dup, md5_v = dedup.is_duplicate_file(res["local_path"], res["douyin_vid"])
+                if is_dup:
+                    try:
+                        os.remove(res["local_path"])
+                    except OSError:
+                        pass
+                    continue
+
+                pf = res["platform"]
+                pf_disp = PF_DISPLAY.get(pf, pf.capitalize())
+                short_id = re.sub(r"[^A-Za-z0-9]", "", res["item_id"])[-12:]
+                vcand = VideoCandidate(pf, res["item_id"], res["url"], res["title"], "", "General_VSLG", res["query"])
+                dmed = DownloadedMedia(vcand, res["local_path"], res["title"], res["duration"], res["width"], res["height"], res["douyin_vid"])
+                heur = analyze_heuristic(dmed, "")
+                fname = f"VSLG_Doc9x16_{sanitize_slug(heur.vn_slug)}_{pf_disp}_{short_id}.mp4"
+                dest_path = os.path.join(VERT_OUTPUT_DIR, fname)
+                if os.path.exists(dest_path):
+                    base, ext = os.path.splitext(fname)
+                    fname = f"{base}_{uuid.uuid4().hex[:4]}{ext}"
+                    dest_path = os.path.join(VERT_OUTPUT_DIR, fname)
+
+                shutil.move(res["local_path"], dest_path)
+                saved_new += 1
+                saved_by_pf[pf] += 1
+
+                rec = {
+                    "filename": fname,
+                    "saved_path": dest_path,
+                    "platform": pf,
+                    "platform_id": f"{pf}:{res['item_id']}",
+                    "url": res["url"],
+                    "title": res["title"],
+                    "duration_sec": res["duration"],
+                    "resolution": f"{res['width']}x{res['height']}",
+                    "is_vertical": True,
+                    "summary_vi": f"[{res['width']}x{res['height']}, {res['duration']}s] {res['title'][:150]}",
+                    "douyin_vid": res["douyin_vid"],
+                    "md5": md5_v,
+                }
+                dedup.register(rec)
+
+                if saved_new % 10 == 0 or saved_new <= 5:
+                    print(
+                        f"  [Saved +{saved_new} | Total={existing_count + saved_new}] {fname} ({res['width']}x{res['height']}, {res['duration']}s) | Mix={dict(saved_by_pf)}",
+                        flush=True,
+                    )
+                if saved_new % 25 == 0:
+                    rebuild_vertical_csv(VERT_OUTPUT_DIR, VERT_CSV_PATH, dedup.history_records)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    # Final CSV sync & staging cleanup
+    total_csv_rows = rebuild_vertical_csv(VERT_OUTPUT_DIR, VERT_CSV_PATH, dedup.history_records)
+    shutil.rmtree(FAST_SSD_STAGING, ignore_errors=True)
+    print(
+        f"\n[CAMPAIGN WAVE COMPLETE in {time.time()-t0:.1f}s] Added +{saved_new} new vertical videos ({dict(saved_by_pf)}) -> Folder Total = {total_csv_rows} vertical 9:16 MP4s!",
+        flush=True,
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--max-new", type=int, default=350)
+    ap.add_argument("--urls-file", default="")
+    ap.add_argument("--scratch-root", default="")
+    ap.add_argument("--page-start", type=int, default=1)
+    ap.add_argument("--seeds-only", action="store_true")
+    args = ap.parse_args()
+    run_massive_vertical_campaign(
+        max_new_videos=args.max_new,
+        extra_urls_file=args.urls_file,
+        scratch_root=args.scratch_root,
+        page_start=args.page_start,
+        seeds_only=args.seeds_only,
+    )
+
+
+if __name__ == "__main__":
+    main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)

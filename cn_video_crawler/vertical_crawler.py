@@ -422,15 +422,23 @@ def discover_bilibili_vertical(
         for pg in range(page_start, page_start + pages_per_q):
             time.sleep(random.uniform(0.22, 0.45))
             try:
-                r = sess.get(
-                    "https://api.bilibili.com/x/web-interface/search/type",
-                    params={"search_type": "video", "keyword": q, "page": pg},
-                    headers={"Referer": "https://search.bilibili.com/"},
-                    timeout=10,
-                )
-                if r.status_code != 200:
-                    break
-                items = ((r.json().get("data") or {}).get("result")) or []
+                items = None
+                for attempt in range(3):
+                    r = sess.get(
+                        "https://api.bilibili.com/x/web-interface/search/type",
+                        params={"search_type": "video", "keyword": q, "page": pg},
+                        headers={"Referer": "https://search.bilibili.com/"},
+                        timeout=10,
+                    )
+                    try:
+                        body = r.json() if r.status_code == 200 else {}
+                    except Exception:
+                        body = {}
+                    if r.status_code == 200 and body.get("code") == 0:
+                        items = (body.get("data") or {}).get("result") or []
+                        break
+                    print(f"    [Bilibili] '{q}' p{pg} thử {attempt + 1}/3 lỗi: HTTP {r.status_code} code={body.get('code')} — chờ rồi thử lại", flush=True)
+                    time.sleep(4 * (attempt + 1))
                 if not items:
                     break
                 for it in items:

@@ -1,246 +1,115 @@
-"""Command-Line Interface & Orchestrator for VSLG Saiza AI Video Crawler."""
+"""Dòng lệnh: nhận yêu cầu crawl của người dùng và chuyển thành Topic."""
 import argparse
-import concurrent.futures
-import json
+import logging
 import os
-import shutil
 import sys
 import time
-from collections import defaultdict
-from typing import List
 
-# Allow running directly via `python D:\project\cn-video-crawler\cn_video_crawler\cli.py`
-if __package__ is None or __package__ == "":
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from cn_video_crawler import config
-    from cn_video_crawler.dedup import DedupManager
-    from cn_video_crawler.discovery import VideoCandidate, discover_parallel, parse_direct_url
-    from cn_video_crawler.downloader import MultiPlatformDownloader
-    from cn_video_crawler.analyzer import VideoSceneAnalyzer, build_scene_filename
-else:
-    from . import config
-    from .dedup import DedupManager
-    from .discovery import VideoCandidate, discover_parallel, parse_direct_url
-    from .downloader import MultiPlatformDownloader
-    from .analyzer import VideoSceneAnalyzer, build_scene_filename
+from .app.auto import AutoOptions, run_until_target
+from .app.crawl import CrawlRun
+from .domain.topic import Topic, build_topic, find_topic_file, read_topic_file
+from .settings import Paths
+from .storage.lock import AlreadyRunning, RunLock
+
+DEFAULT_PREFIX = "CNVideo"
 
 
-def run_pipeline(
-    output_dir: str = config.DEFAULT_OUTPUT_DIR,
-    platforms: List[str] = None,
-    max_per_platform: int = 8,
-    max_total: int = 30,
-    max_duration: int = config.MAX_DURATION_SEC,
-    seed_urls: List[str] = None,
-    extra_queries: List[str] = None,
-    dl_workers: int = 3,
-) -> dict:
-    platforms = platforms or list(config.SUPPORTED_PLATFORMS)
-    os.makedirs(output_dir, exist_ok=True)
-    os.makedirs(config.STAGING_DIR, exist_ok=True)
-
-    dedup = DedupManager(config.DRIVE_PROJECT_ROOT, config.HISTORY_PATH)
-    print(f"[Init] Loaded {len(dedup.known_vids)} existing Drive video IDs & {len(dedup.known_urls)} history URLs.")
-    print(f"[Init] Output directory (flat): {output_dir}")
-
-    # 1. Build query map
-    scene_queries = {k: list(v) for k, v in config.SCENE_QUERIES.items()}
-    if extra_queries:
-        scene_queries.setdefault("Canh2_CanBanThaiRa", []).extend(extra_queries)
-
-    # 2. Parallel discovery across platforms
-    candidates: List[VideoCandidate] = []
-    if seed_urls:
-        for u in seed_urls:
-            c = parse_direct_url(u)
-            if c and not dedup.is_duplicate_candidate(c.url, c.platform, c.item_id):
-                candidates.append(c)
-
-    print(f"[Discovery] Searching in parallel across: {', '.join(platforms)} ...")
-    discovered = discover_parallel(scene_queries, platforms, per_query_limit=6, max_workers=4)
-    seen = {f"{c.platform}:{c.item_id}" for c in candidates}
-    for c in discovered:
-        key = f"{c.platform}:{c.item_id}"
-        if key not in seen and not dedup.is_duplicate_candidate(c.url, c.platform, c.item_id):
-            seen.add(key)
-            candidates.append(c)
-
-    # Balance candidates across platforms in priority order: Douyin -> Xiaohongshu -> Kuaishou -> Bilibili -> Weibo
-    by_pf = defaultdict(list)
-    for c in candidates:
-        by_pf[c.platform].append(c)
-
-    for pf in platforms:
-        print(f"  - Found {len(by_pf[pf])} new candidate URLs on {pf}")
-
-    ordered_queue: List[VideoCandidate] = []
-    # Interleave platforms so every platform gets fair representation
-    max_len = max((len(v) for v in by_pf.values()), default=0)
-    unique_pfs = list(dict.fromkeys(["tiktok"] + platforms))
-    for idx in range(max_len):
-        for pf in unique_pfs:
-            if idx < len(by_pf[pf]):
-                ordered_queue.append(by_pf[pf][idx])
-
-    # 3. Parallel Download + AI Scene Analysis + Export
-    downloader = MultiPlatformDownloader(config.STAGING_DIR)
-    analyzer = VideoSceneAnalyzer(config.SHEETS_DIR)
-
-    saved_per_pf = defaultdict(int)
-    saved_records = []
-
-    def _process_candidate(cand: VideoCandidate):
-        media = downloader.download(cand)
-        if not media:
-            return None
-        if media.duration < config.MIN_DURATION_SEC or media.duration > max_duration:
-            try:
-                os.remove(media.local_path)
-            except OSError:
-                pass
-            return None
-        is_dup, dup_info = dedup.is_duplicate_file(media.local_path, media.douyin_vid)
-        if is_dup:
-            try:
-                os.remove(media.local_path)
-            except OSError:
-                pass
-            return ("DUP", cand, dup_info)
-        analysis = analyzer.analyze(media)
-        return ("OK", media, analysis, dup_info)
-
-    # Process in waves so we respect max_per_platform and max_total cleanly
-    batch_size = dl_workers * 3
-    cursor = 0
-    while cursor < len(ordered_queue) and len(saved_records) < max_total:
-        wave = []
-        while cursor < len(ordered_queue) and len(wave) < batch_size:
-            cand = ordered_queue[cursor]
-            cursor += 1
-            if saved_per_pf[cand.platform] >= max_per_platform:
-                continue
-            wave.append(cand)
-        if not wave:
-            continue
-
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=dl_workers)
-        try:
-            futs = [pool.submit(_process_candidate, c) for c in wave]
-            done_futs, _ = concurrent.futures.wait(futs, timeout=45)
-            for fut in done_futs:
-                try:
-                    res = fut.result()
-                except Exception:
-                    continue
-                if not res:
-                    continue
-                if res[0] == "DUP":
-                    _, cand, reason = res
-                    print(f"  [Skip-Dup] {cand.platform}:{cand.item_id} ({reason})")
-                    continue
-
-                _, media, analysis, md5_hash = res
-                cand = media.candidate
-                if not analysis.is_relevant or analysis.has_platform_watermark:
-                    print(f"  [Reject-AI] {cand.platform}:{cand.item_id} (relevant={analysis.is_relevant}, wm={analysis.has_platform_watermark})")
-                    try:
-                        os.remove(media.local_path)
-                    except OSError:
-                        pass
-                    continue
-
-                if saved_per_pf[cand.platform] >= max_per_platform or len(saved_records) >= max_total:
-                    try:
-                        os.remove(media.local_path)
-                    except OSError:
-                        pass
-                    continue
-
-                fname = build_scene_filename(analysis.scenes, analysis.vn_slug, cand.platform, cand.item_id)
-                dest_path = os.path.join(output_dir, fname)
-                if os.path.exists(dest_path):
-                    base, ext = os.path.splitext(fname)
-                    dest_path = os.path.join(output_dir, f"{base}_{int(time.time())%10000}{ext}")
-
-                if not os.path.exists(media.local_path):
-                    continue
-                shutil.move(media.local_path, dest_path)
-                saved_per_pf[cand.platform] += 1
-
-                rec = {
-                    "filename": os.path.basename(dest_path),
-                    "saved_path": dest_path,
-                    "platform": cand.platform,
-                    "platform_id": f"{cand.platform}:{cand.item_id}",
-                    "url": cand.url,
-                    "title": media.resolved_title,
-                    "duration_sec": round(media.duration, 1),
-                    "resolution": f"{media.width}x{media.height}",
-                    "scenes": analysis.scenes,
-                    "vn_slug": analysis.vn_slug,
-                    "summary_vi": analysis.summary_vi,
-                    "analysis_method": analysis.method,
-                    "contact_sheet": analysis.contact_sheet_path,
-                    "douyin_vid": media.douyin_vid,
-                    "md5": md5_hash,
-                }
-                dedup.register(rec)
-                saved_records.append(rec)
-                print(f"  [Saved #{len(saved_records)}] {rec['filename']} ({rec['duration_sec']}s, {rec['resolution']})")
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-
-    manifest_path = os.path.join(config.LOCAL_WORK_DIR, "latest_run_manifest.json")
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "output_dir": output_dir,
-                "total_saved": len(saved_records),
-                "by_platform": dict(saved_per_pf),
-                "videos": saved_records,
-            },
-            f,
-            ensure_ascii=False,
-            indent=2,
-        )
-    print(f"[Done] Saved {len(saved_records)} videos into {output_dir}")
-    return {"total_saved": len(saved_records), "by_platform": dict(saved_per_pf), "videos": saved_records}
+def _read_lines(path: str) -> list[str]:
+    with open(path, encoding="utf-8-sig") as f:
+        return [s for s in (line.strip() for line in f) if s and not s.startswith("#")]
 
 
-def main():
-    parser = argparse.ArgumentParser(description="VSLG Saiza Multi-Platform Chinese Video AI Crawler")
-    parser.add_argument("--output-dir", default=config.DEFAULT_OUTPUT_DIR, help="Single flat output directory")
-    parser.add_argument(
-        "--platforms",
-        nargs="+",
-        default=config.SUPPORTED_PLATFORMS,
-        help="Platforms to crawl in parallel (douyin xiaohongshu kuaishou bilibili weibo)",
-    )
-    parser.add_argument("--max-per-platform", type=int, default=8, help="Max videos to save per platform")
-    parser.add_argument("--max-total", type=int, default=30, help="Max total videos per run")
-    parser.add_argument("--max-duration", type=int, default=config.MAX_DURATION_SEC, help="Max duration in seconds")
-    parser.add_argument("--urls-file", help="Optional text file with direct video URLs (one per line)")
-    parser.add_argument("--extra-query", action="append", help="Additional Chinese search keyword(s)")
-    parser.add_argument("--workers", type=int, default=3, help="Parallel download workers")
-    args = parser.parse_args()
-
-    seed_urls = []
-    if args.urls_file and os.path.exists(args.urls_file):
-        with open(args.urls_file, "r", encoding="utf-8") as f:
-            seed_urls = [line.strip() for line in f if line.strip() and not line.strip().startswith("#")]
-
-    run_pipeline(
-        output_dir=args.output_dir,
-        platforms=args.platforms,
-        max_per_platform=args.max_per_platform,
-        max_total=args.max_total,
-        max_duration=args.max_duration,
-        seed_urls=seed_urls,
-        extra_queries=args.extra_query,
-        dl_workers=args.workers,
-    )
+def _split(text: str) -> list[str]:
+    return [s.strip() for s in text.replace("，", ",").split(",") if s.strip()]
 
 
-if __name__ == "__main__":
-    main()
-    os._exit(0)
+def topic_from_args(args, paths: Paths) -> Topic:
+    """File chủ đề làm nền; tham số dòng lệnh ghi đè (riêng --exclude thì cộng thêm)."""
+    data = read_topic_file(find_topic_file(args.topic, paths.topics)) if args.topic else {}
+    queries = list(args.query or []) + (_read_lines(args.keywords_file) if args.keywords_file else [])
+    if queries:
+        data["queries"] = queries
+    if args.must_contain:
+        data["must_contain_core"] = _split(args.must_contain)
+    if args.exclude:
+        data["exclude_terms"] = list(data.get("exclude_terms") or []) + _split(args.exclude)
+    if args.platforms:
+        data["platforms"] = _split(args.platforms)
+    for key in ("prefix", "output_dir"):
+        if getattr(args, key):
+            data[key] = getattr(args, key)
+    if args.allow_horizontal:
+        data["vertical_only"] = False
+    if not data.get("queries") and not getattr(args, "urls_file", None):
+        raise ValueError("Cần cho biết muốn crawl gì: --topic <tên>, --query <từ khóa> hoặc --urls-file <file link>")
+    if not args.topic:
+        data.setdefault("prefix", DEFAULT_PREFIX)
+    return build_topic(data, paths.outputs)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="cn_video_crawler", description="Crawl video mạng xã hội Trung Quốc theo yêu cầu")
+    sub = ap.add_subparsers(dest="command", required=True)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--topic", "--preset", default="", help="tên file trong <data>/topics hoặc đường dẫn JSON")
+    common.add_argument("--query", action="append", help="từ khóa tiếng Trung (lặp lại được)")
+    common.add_argument("--keywords-file", default="", help="file từ khóa, mỗi dòng một từ")
+    common.add_argument("--must-contain", default="", help="tiêu đề phải chứa một trong các từ này, cách nhau bằng dấu phẩy")
+    common.add_argument("--exclude", default="", help="bỏ video có các từ này")
+    common.add_argument("--platforms", default="", help="chỉ dùng các nền tảng này, ví dụ douyin,bilibili")
+    common.add_argument("--prefix", default="", help="tiền tố tên file")
+    common.add_argument("--output-dir", default="", help="thư mục lưu video")
+    common.add_argument("--allow-horizontal", action="store_true", help="lấy cả video ngang")
+    common.add_argument("--page-start", type=int, default=1, help="trang tìm kiếm bắt đầu")
+    common.add_argument("--wait", action="store_true", help="nếu có đợt khác đang chạy thì chờ")
+    common.add_argument("--verbose", action="store_true", help="in cả lỗi chi tiết của từng link")
+
+    crawl = sub.add_parser("crawl", parents=[common], help="chạy một đợt")
+    crawl.add_argument("--max-new", type=int, default=200, help="số video mới tối đa")
+    crawl.add_argument("--urls-file", default="", help="file link đưa thẳng, mỗi dòng một link")
+    crawl.add_argument("--seeds-only", action="store_true", help="chỉ tải link trong --urls-file, không tìm thêm")
+
+    auto = sub.add_parser("auto", parents=[common], help="chạy nhiều đợt tới khi đủ số video")
+    auto.add_argument("--target", type=int, required=True, help="tổng số video muốn có trong thư mục")
+    auto.add_argument("--wave-size", type=int, default=AutoOptions.wave_size)
+    auto.add_argument("--min-gain", type=int, default=AutoOptions.min_gain)
+    auto.add_argument("--max-pages", type=int, default=AutoOptions.max_pages)
+    auto.add_argument("--max-hours", type=float, default=AutoOptions.max_hours)
+
+    sub.add_parser("topics", help="liệt kê chủ đề đã lưu")
+    return ap
+
+
+def _setup_logging(paths: Paths, name: str, verbose: bool) -> None:
+    os.makedirs(paths.runs, exist_ok=True)
+    handlers = [logging.StreamHandler(sys.stdout),
+                logging.FileHandler(os.path.join(paths.runs, f"{name}_{time.strftime('%Y%m%d-%H%M%S')}.log"), encoding="utf-8")]
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(message)s", datefmt="%H:%M:%S", handlers=handlers, force=True)
+    logging.getLogger(__package__).setLevel(logging.DEBUG if verbose else logging.INFO)
+    logging.getLogger("primp").setLevel(logging.ERROR)
+
+
+def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    args = build_parser().parse_args(argv)
+    paths = Paths.from_env()
+    if args.command == "topics":
+        names = sorted(n[:-5] for n in os.listdir(paths.topics) if n.endswith(".json")) if os.path.isdir(paths.topics) else []
+        print("\n".join(names) or f"Chưa có chủ đề nào trong {paths.topics}")
+        return 0
+    try:
+        topic = topic_from_args(args, paths)
+        _setup_logging(paths, topic.name, args.verbose)
+        with RunLock(paths.lock, wait=args.wait):
+            if args.command == "auto":
+                run_until_target(topic, paths, AutoOptions(args.target, args.wave_size, args.min_gain, args.max_pages,
+                                                           max_hours=args.max_hours, page_start=args.page_start))
+            else:
+                urls = _read_lines(args.urls_file) if args.urls_file else []
+                CrawlRun(topic, paths, args.page_start).run(args.max_new, urls, search=not args.seeds_only)
+    except (ValueError, FileNotFoundError, AlreadyRunning, RuntimeError) as ex:
+        print(f"Lỗi: {ex}", file=sys.stderr)
+        return 2
+    return 0

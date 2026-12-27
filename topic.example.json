@@ -1,0 +1,28 @@
+{
+  "_huong_dan": "Chép file này vào <data>/topics/<ten_chu_de>.json rồi điền theo yêu cầu. Khóa bắt đầu bằng _ là ghi chú. Chỉ name và queries là bắt buộc.",
+  "name": "ten_chu_de",
+  "prefix": "TenChuDe",
+  "label": "Nhãn trong bảng kê CSV",
+  "queries": ["<từ khóa tiếng Trung 1>", "<từ khóa tiếng Trung 2>"],
+
+  "_loc": "must_contain_core: tiêu đề phải có ít nhất một từ. Bỏ trống thì tự so với từ khóa đã tìm. must_contain_action: thêm điều kiện thứ hai.",
+  "must_contain_core": [],
+  "must_contain_action": [],
+  "exclude_terms": [],
+
+  "vertical_only": true,
+  "min_duration": 4.5,
+  "max_duration": 300,
+
+  "_nguon": "Bỏ trống = mặc định. platforms: douyin, bilibili, zhihu, xiaohongshu, weibo, ixigua, acfun, haokan, kuaishou, weishi, tiktok. search_engines: bilibili, yahoo, mainland.",
+  "platforms": [],
+  "search_engines": [],
+
+  "_ten_file": "slug_rules: mỗi nhóm lấy luật khớp đầu tiên để ghép vào tên file. Không khớp thì dùng default_slug.",
+  "default_slug": "TenChuDe",
+  "slug_rules": [[{"any": ["<từ trong tiêu đề>"], "tag": "NhanTrongTenFile"}]],
+
+  "_khac": "output_dir bỏ trống = <data>/outputs/<name>. dedup_dirs: thư mục chỉ đọc tên file để chống trùng. expand: gốc mở rộng từ khóa cho lệnh auto.",
+  "dedup_dirs": [],
+  "expand": {"stems": [], "suffixes": [], "exclude": []}
+}

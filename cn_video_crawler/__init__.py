@@ -1,2 +1,1 @@
-"""CN Video Crawler - Multi-Platform Chinese Short-Video AI Crawler & Classifier (No Watermark)."""
-__version__ = "2.0.0"
+"""Khung crawl video từ mạng xã hội Trung Quốc. Chủ đề do người dùng yêu cầu, không nằm trong code."""

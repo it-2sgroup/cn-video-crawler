@@ -9,5 +9,8 @@ __pycache__/
 *.png
 _workspace/
 staging*/
+presets/
+topics/
+outputs/
 .vscode/
 .idea/

@@ -12,9 +12,9 @@ from collections import Counter
 from urllib.parse import unquote
 
 import primp
-from lxml import html as lxml_html
+from lxml import etree, html as lxml_html
 
-logging.getLogger("primp").setLevel(logging.ERROR)
+log = logging.getLogger(__name__)
 
 SEARCH_URL = "https://search.yahoo.com/search"
 # Phiên bản Chrome đã thử thật với Yahoo ngày 27/12/2026 (mỗi bản 9/9 lượt có kết quả). Không dùng "chrome" chung
@@ -47,7 +47,10 @@ def parse_yahoo_html(text: str) -> list[dict]:
     """Đọc kết quả từ trang Yahoo, cả bố cục máy tính lẫn mobile. Trả về [{href, title, body}]."""
     if not (text or "").strip():
         return []
-    tree = lxml_html.fromstring(text)
+    try:
+        tree = lxml_html.fromstring(text)
+    except (etree.ParserError, ValueError):
+        return []
     out, seen = [], set()
     for box in tree.xpath("//div[contains(@class,'compTitle')]"):
         links = box.xpath(".//a[@href]")
@@ -108,12 +111,12 @@ class YahooSearcher:
             self._fails = 0
             if self._pause_idx >= len(self.pauses):
                 self.stopped = True
-                print(f"    [Yahoo] Vẫn bị từ chối sau {len(self.pauses)} lần nghỉ — bỏ các lượt tìm còn lại. {dict(self.stats)}", flush=True)
+                log.warning("[Yahoo] Vẫn bị từ chối sau %d lần nghỉ, bỏ các lượt tìm còn lại. %s", len(self.pauses), dict(self.stats))
                 return
             wait = self.pauses[self._pause_idx]
             self._pause_idx += 1
             self._resume_at = time.time() + wait
-            print(f"    [Yahoo] Bị từ chối {self.fail_limit} lượt liên tiếp ({label}) — nghỉ {wait}s", flush=True)
+            log.warning("[Yahoo] Bị từ chối %d lượt liên tiếp (%s), nghỉ %ss", self.fail_limit, label, wait)
 
     def search(self, query: str, page: int = 1) -> list[dict]:
         """Trả về [] khi thật sự không có kết quả; ném YahooBlocked khi bị từ chối."""
@@ -145,5 +148,3 @@ class YahooSearcher:
                 self._sleep(1.5 * (attempt + 1))
         raise YahooBlocked(query)
 
-
-YAHOO = YahooSearcher()

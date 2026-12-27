@@ -1,11 +1,10 @@
 # AGENTS.md — Quy tắc làm việc trong repo `cn-video-crawler`
 
-Tuân thủ bản đồ chung tại `D:\project\AGENTS.md`:
+Tuân thủ bản đồ chung tại `D:\project\AGENTS.md`. Cách chạy và kiến trúc: xem `README.md`.
 
-1. **Tách biệt Code và Data:**
-   - Mã nguồn nằm tại `D:\project\cn-video-crawler\`. Không lưu video `.mp4`, ảnh chụp `contact_sheets`, hay thư mục `staging*` bên trong `D:\project\cn-video-crawler\`.
-   - Toàn bộ dữ liệu runtime (`crawl_history.json`, `contact_sheets\`, `outputs\`, `staging*\`) nằm tại `D:\data\cn-video-crawler\` (đọc qua biến môi trường `CN_CRAWLER_DATA` hoặc `$DATA_ROOT\cn-video-crawler` trong `cn_video_crawler/config.py`).
-2. **Hỗ trợ đa ngành hàng / đa chủ đề video:**
-   - Mọi chủ đề/sản phẩm mới có thể truyền trực tiếp qua CLI (`--query`, `--keywords-file`, `--must-contain`, `--exclude`, `--prefix`, `--output-dir`) hoặc tạo file cấu hình JSON trong `presets/<ten_chu_de>.json` rồi gọi `--preset <ten_chu_de>`.
-3. **Bộ lọc khung dọc TikTok (`vertical_crawler.py` & `nologin_portal_crawler.py`):**
-   - Mặc định chặn 100% YouTube và chỉ giữ video khung dọc `height > width` (`height / width >= 1.12`, tính cả cờ xoay `rotate 90°/270°`); có thể mở cả video ngang nếu truyền `--allow-horizontal`.
+1. **Repo chỉ là khung.** Không đưa từ khóa, tên sản phẩm, thương hiệu, nhãn hay đường dẫn riêng của một chủ đề vào code. Người dùng yêu cầu crawl gì thì dùng tham số dòng lệnh hoặc tạo `D:\data\cn-video-crawler\topics\<ten>.json` từ `topic.example.json`.
+2. **Không viết script riêng cho một chiến dịch.** Thiếu tính năng thì thêm trường tùy chọn vào `Topic` để mọi chủ đề dùng được.
+3. **Tách code và data.** Video, ảnh, log, lịch sử, chủ đề nằm ở `D:\data\cn-video-crawler\`. Chạy thử thì đặt `CN_CRAWLER_DATA` sang thư mục tạm để không đụng lịch sử thật.
+4. **Giữ chiều phụ thuộc giữa các lớp** như bảng trong README.
+5. **Mặc định chỉ lấy video dọc và không dùng YouTube.** Video ngang chỉ khi người dùng yêu cầu.
+6. **Trước khi commit** chạy `python -X utf8 -m unittest discover -s tests -t .`. `tests/test_repo_clean.py` chặn từ khóa gắn cứng, đường dẫn ổ đĩa, dữ liệu trong repo và phụ thuộc sai lớp; đừng nới danh sách ngoại lệ để cho qua.

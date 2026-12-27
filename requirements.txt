@@ -1,5 +1,6 @@
 requests>=2.31.0
 curl_cffi>=0.7.0
-ddgs>=9.0.0
-videodl>=0.1.0
+primp>=2.0.2
+lxml>=5.0.0
+videofetch>=0.9.1
 yt-dlp>=2025.1.0

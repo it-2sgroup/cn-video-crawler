@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import time
 from typing import Set, Dict, Any
 
 VID_PATTERN = re.compile(r"(?:^|[^0-9a-zA-Z])(v[0-9a-z]{4}f[0-9a-z]{18,34})(?:$|[^0-9a-zA-Z])", re.I)
@@ -36,21 +38,39 @@ class DedupManager:
     def _load_history(self) -> None:
         if not os.path.exists(self.history_path):
             return
+        bak = self.history_path + ".bak"
         try:
-            with open(self.history_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            self.history_records = data.get("records", [])
-            for rec in self.history_records:
-                if rec.get("url"):
-                    self.known_urls.add(rec["url"])
-                if rec.get("platform_id"):
-                    self.known_platform_ids.add(rec["platform_id"])
-                if rec.get("douyin_vid"):
-                    self.known_vids.add(rec["douyin_vid"].lower())
-                if rec.get("md5"):
-                    self.known_md5s.add(rec["md5"])
-        except Exception:
-            pass
+            self.history_records = self._read_records(self.history_path)
+        except (ValueError, AttributeError) as ex:
+            # Không bao giờ coi file hỏng là lịch sử rỗng: lần ghi sau sẽ xóa sạch lịch sử thật.
+            try:
+                self.history_records = self._read_records(bak)
+            except (OSError, ValueError, AttributeError):
+                raise RuntimeError(
+                    f"Lịch sử chống trùng bị hỏng và không có bản sao lưu dùng được: {self.history_path} ({ex}). "
+                    "Dừng lại để không ghi đè; hãy khôi phục file này trước."
+                ) from ex
+            broken = f"{self.history_path}.hong-{time.strftime('%Y%m%d-%H%M%S')}"
+            shutil.copy2(self.history_path, broken)
+            print(f"[Dedup] Lịch sử bị hỏng, đã khôi phục {len(self.history_records)} dòng từ {bak} (bản hỏng giữ ở {broken})", flush=True)
+            self.save()
+        else:
+            shutil.copy2(self.history_path, bak + ".tmp")
+            os.replace(bak + ".tmp", bak)
+        for rec in self.history_records:
+            if rec.get("url"):
+                self.known_urls.add(rec["url"])
+            if rec.get("platform_id"):
+                self.known_platform_ids.add(rec["platform_id"])
+            if rec.get("douyin_vid"):
+                self.known_vids.add(rec["douyin_vid"].lower())
+            if rec.get("md5"):
+                self.known_md5s.add(rec["md5"])
+
+    @staticmethod
+    def _read_records(path: str) -> list[Dict[str, Any]]:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f).get("records", [])
 
     def is_duplicate_candidate(self, url: str, platform: str, item_id: str) -> bool:
         pid = f"{platform}:{item_id}"
@@ -86,5 +106,17 @@ class DedupManager:
 
     def save(self) -> None:
         os.makedirs(os.path.dirname(self.history_path), exist_ok=True)
-        with open(self.history_path, "w", encoding="utf-8") as f:
+        # Ghi ra file tạm rồi đổi tên, để tắt máy giữa chừng không làm hỏng file chính
+        tmp = f"{self.history_path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"records": self.history_records}, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(tmp, self.history_path)
+                return
+            except PermissionError:  # Windows: chương trình khác đang mở file
+                if attempt == 4:
+                    raise
+                time.sleep(0.2 * (attempt + 1))

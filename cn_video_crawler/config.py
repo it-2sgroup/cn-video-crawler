@@ -1,10 +1,8 @@
 """Configuration and default keyword pool for CN Multi-Platform Short-Video AI Crawler."""
 import os
 
-# Default project root on Google Drive (optional; overridable via CLI --output-dir / --preset)
+# Thư mục Google Drive cũ: CHỈ đọc tên file để chống trùng, không bao giờ ghi vào đây
 DRIVE_PROJECT_ROOT = os.environ.get("CN_CRAWLER_DRIVE_ROOT", r"G:\My Drive\1. VỆ SINH LỒNG GIẶT - SAIZA")
-TARGET_PARENT_DIR = os.path.join(DRIVE_PROJECT_ROOT, "3. Voice Viral - VSLG")
-DEFAULT_OUTPUT_DIR = os.path.join(TARGET_PARENT_DIR, "00_AI_Crawled_NoWatermark")
 
 # Local workspace staging & metadata cache (stored under DATA_ROOT per D:\project\AGENTS.md)
 DATA_ROOT = os.environ.get("DATA_ROOT", r"D:\data")
@@ -12,6 +10,11 @@ LOCAL_WORK_DIR = os.environ.get("CN_CRAWLER_DATA", os.path.join(DATA_ROOT, "cn-v
 STAGING_DIR = os.path.join(LOCAL_WORK_DIR, "staging")
 SHEETS_DIR = os.path.join(LOCAL_WORK_DIR, "contact_sheets")
 HISTORY_PATH = os.path.join(LOCAL_WORK_DIR, "crawl_history.json")
+SKIP_CACHE_PATH = os.path.join(LOCAL_WORK_DIR, "skip_candidates.jsonl")
+
+# Nơi lưu video mặc định khi không truyền --output-dir / --preset (luôn ở ổ D, theo D:\project\AGENTS.md)
+OUTPUTS_DIR = os.path.join(LOCAL_WORK_DIR, "outputs")
+DEFAULT_OUTPUT_DIR = os.path.join(OUTPUTS_DIR, "vslg_cli")
 
 # Expanded 10-platform ecosystem (Chinese mainland + Pan-Asian/Global no-watermark sources)
 SUPPORTED_PLATFORMS = [

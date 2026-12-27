@@ -18,8 +18,6 @@ if __package__ is None or __package__ == "":
 
 import requests
 from curl_cffi import requests as creq
-from ddgs import DDGS
-from videodl.modules.sources.haokan import HaokanVideoClient
 from videodl.modules.sources.weibo import WeiboVideoClient
 from videodl.modules.common import CommonVideoClientBuilder
 
@@ -28,12 +26,14 @@ from cn_video_crawler.dedup import DedupManager
 from cn_video_crawler.analyzer import analyze_heuristic, sanitize_slug
 from cn_video_crawler.discovery import VideoCandidate
 from cn_video_crawler.downloader import DownloadedMedia, stream_download_file
+from cn_video_crawler.yahoo_search import YAHOO, YahooBlocked
 from cn_video_crawler.vertical_crawler import (
     ACTIVE_TOPIC,
     PF_DISPLAY,
     configure_topic_profile,
     discover_bilibili_vertical,
     download_bilibili_mp4,
+    fetch_haokan,
     is_strict_vslg_relevant,
     probe_video_vertical,
     rebuild_vertical_csv,
@@ -66,43 +66,18 @@ def check_and_dl_haokan_vertical(vid: str, query: str) -> dict | None:
     tmp_p = os.path.join(G1G2_STAGING, f"hk_{vid}_{uuid.uuid4().hex[:5]}.mp4")
     u = f"https://haokan.baidu.com/v?vid={vid}"
     try:
-        hk = HaokanVideoClient(work_dir=G1G2_STAGING, disable_print=True, max_retries=1)
-        parsed = hk.parsefromurl(u, request_overrides={"timeout": 8})
-        if not parsed or not parsed[0].get("raw_data"):
-            return None
-        cur = (((parsed[0]["raw_data"].get("data") or {}).get("apiData") or {}).get("curVideoMeta")) or {}
-        title = (cur.get("title") or "").strip()
-        if not is_strict_vslg_relevant(title, "", "haokan"):
-            return None
-        dur = float(cur.get("duration") or 0)
-        if dur < 4.5 or dur > 260:
-            return None
-        best_url = ""
-        for c in sorted(cur.get("clarityUrl") or [], key=lambda x: float(x.get("videoSize") or 0), reverse=True):
-            hw = str(c.get("vodVideoHW") or "")
-            if "$$" in hw:
-                vh, vw = [int(x) for x in hw.split("$$", 1)]
-                if vh > vw and (vh / float(max(vw, 1))) >= 1.12 and float(c.get("videoSize") or 0) <= 65:
-                    if str(c.get("url") or "").startswith("http"):
-                        best_url = c["url"]
-                        break
-        if not best_url or not stream_download_file(best_url, tmp_p, headers={"Referer": "https://haokan.baidu.com/"}):
-            if os.path.exists(tmp_p):
-                os.remove(tmp_p)
-            return None
-        meta = probe_video_vertical(tmp_p)
-        if not meta or not meta["is_vertical"]:
-            if os.path.exists(tmp_p):
-                os.remove(tmp_p)
-            return None
-        return {"platform": "haokan", "item_id": vid, "url": u, "title": title, "query": query, "local_path": tmp_p, **meta}
-    except Exception:
-        if os.path.exists(tmp_p):
-            try:
-                os.remove(tmp_p)
-            except OSError:
-                pass
-        return None
+        ok, title, _ = fetch_haokan(vid, tmp_p, G1G2_STAGING)
+        meta = probe_video_vertical(tmp_p) if ok else None
+        if meta and meta["is_vertical"]:
+            return {"platform": "haokan", "item_id": vid, "url": u, "title": title, "query": query, "local_path": tmp_p, **meta}
+    except Exception as ex:
+        print(f"    [Haokan] {vid} lỗi {type(ex).__name__}: {str(ex)[:100]}", flush=True)
+    if os.path.exists(tmp_p):
+        try:
+            os.remove(tmp_p)
+        except OSError:
+            pass
+    return None
 
 
 def check_and_dl_weibo_vertical(oid: str, fallback_title: str, query: str, wb_base_headers: dict) -> dict | None:
@@ -206,12 +181,11 @@ def run_g1_g2_nologin(max_new: int = 150, page_start: int = 1):
     for q in q_pool[:12]:
         time.sleep(random.uniform(0.95, 1.35))
         try:
-            with DDGS(timeout=8) as d:
-                for r in d.text(f"site:weibo.com/tv/show {q}", backend="yahoo", max_results=10, page=page_start):
-                    m = WEIBO_RE.search(r.get("href") or "")
-                    if m and f"weibo:{m.group(1)}" not in dedup.known_platform_ids:
-                        wb_ids.setdefault(m.group(1), (strip_html(r.get("title") or ""), q))
-        except Exception:
+            for r in YAHOO.search(f"site:weibo.com/tv/show {q}", page=page_start):
+                m = WEIBO_RE.search(r.get("href") or "")
+                if m and f"weibo:{m.group(1)}" not in dedup.known_platform_ids:
+                    wb_ids.setdefault(m.group(1), (strip_html(r.get("title") or ""), q))
+        except YahooBlocked:
             break
 
     wb_hdrs = WeiboVideoClient(work_dir=G1G2_STAGING, disable_print=True).default_headers

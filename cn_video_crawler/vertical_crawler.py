@@ -30,8 +30,7 @@ import urllib.parse
 import uuid
 from collections import defaultdict
 
-logging.getLogger("primp").setLevel(logging.WARNING)
-logging.getLogger("ddgs").setLevel(logging.WARNING)
+logging.getLogger("primp").setLevel(logging.ERROR)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 if __package__ is None or __package__ == "":
@@ -40,7 +39,6 @@ if __package__ is None or __package__ == "":
 import requests
 import yt_dlp
 from curl_cffi import requests as creq
-from ddgs import DDGS
 from videodl.modules.common import CommonVideoClientBuilder
 from videodl.modules.sources.weibo import WeiboVideoClient
 from videodl.modules.sources.zhihu import ZhihuVideoClient
@@ -50,11 +48,12 @@ from videodl.modules.sources.haokan import HaokanVideoClient
 from cn_video_crawler import config
 from cn_video_crawler.dedup import DedupManager
 from cn_video_crawler.analyzer import analyze_heuristic, sanitize_slug
-from cn_video_crawler.discovery import VideoCandidate
+from cn_video_crawler.discovery import VideoCandidate, parse_bili_duration
 from cn_video_crawler.downloader import DownloadedMedia, stream_download_file, VID_TAG_RE
+from cn_video_crawler.skip_cache import SkipCache, terms_fingerprint
+from cn_video_crawler.yahoo_search import YAHOO, YahooBlocked
 
-DRIVE_PARENT = r"G:\My Drive\1. VỆ SINH LỒNG GIẶT - SAIZA\3. Voice Viral - VSLG"
-VERT_OUTPUT_DIR = os.path.join(DRIVE_PARENT, "02_ChienDich_VSLG_KhungDoc_TikTok_DaNenTang_TQ")
+VERT_OUTPUT_DIR = os.path.join(config.OUTPUTS_DIR, "vslg_9x16")
 VERT_CSV_PATH = os.path.join(VERT_OUTPUT_DIR, "_DANH_SACH_VIDEO_VSLG_KHUNG_DOC_TIKTOK.csv")
 FAST_SSD_STAGING = os.path.join(config.LOCAL_WORK_DIR, "staging_vertical")
 BOOSTER_LOG_JSON = os.path.join(config.LOCAL_WORK_DIR, "booster_saved_records.json")
@@ -185,6 +184,11 @@ PF_DISPLAY = {
     "weishi": "Weishi",
     "tiktok": "TikTok",
 }
+
+
+# Thứ tự chạy theo tỷ lệ lưu được đo ở 44 đợt ngày 25-26/12/2026 (Douyin 50%, Zhihu 5%, còn lại dưới 1%)
+PLATFORM_WEIGHTS = {"douyin": 5, "bilibili": 3, "weibo": 2}
+YAHOO_PRIORITY = {"douyin": 0, "zhihu": 1, "xiaohongshu": 2, "weibo": 3, "ixigua": 4, "acfun": 5, "haokan": 6}
 
 
 def strip_html(text: str) -> str:
@@ -369,6 +373,16 @@ def sync_booster_records(dedup: DedupManager):
     return merged
 
 
+def csv_category(filename: str, topic: dict) -> str:
+    if str(topic["name"]).startswith("vslg"):
+        if filename.startswith("Canh1_"):
+            return "Cảnh 1 - Hook nhúng lồng giặt (Khung dọc 9:16)"
+        label = "Video VSLG & Tẩy lồng giặt"
+    else:
+        label = f"Video {topic['prefix']}"
+    return f"{label} (Khung ngang)" if "_Ngang_" in filename else f"{label} (Khung dọc 9:16 TikTok)"
+
+
 def rebuild_vertical_csv(vert_dir: str, csv_path: str, history_records: list):
     by_fn = {r.get("filename"): r for r in history_records if r.get("filename")}
     mp4s = sorted([f for f in os.listdir(vert_dir) if f.lower().endswith(".mp4")])
@@ -390,8 +404,7 @@ def rebuild_vertical_csv(vert_dir: str, csv_path: str, history_records: list):
         if res and str(res) not in desc:
             desc = f"[{res}{f', {dur}s' if dur else ''}] {desc}"
         url = rec.get("url", "")
-        cat = "Cảnh 1 - Hook nhúng lồng giặt (Khung dọc 9:16)" if fn.startswith("Canh1_") else "Video VSLG & Tẩy lồng giặt (Khung dọc 9:16 TikTok)"
-        rows.append([str(idx), fn, cat, pf_disp, sz_mb, desc[:240], url])
+        rows.append([str(idx), fn, csv_category(fn, ACTIVE_TOPIC), pf_disp, sz_mb, desc[:240], url])
 
     with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
@@ -402,6 +415,31 @@ def rebuild_vertical_csv(vert_dir: str, csv_path: str, history_records: list):
 
 # ---------------- DISCOVERY WORKERS ----------------
 
+BILI_BLOCK_LIMIT = 3  # số từ khóa liên tiếp bị chặn thì tạm nghỉ Bilibili
+
+
+def _bili_search_page(sess, query: str, page: int) -> tuple[list | None, str]:
+    """Trả về (danh sách kết quả, ''), hoặc (None, lý do) khi bị chặn/lỗi. Chỉ thử lại một lần."""
+    reason = ""
+    for attempt in range(2):
+        if attempt:
+            time.sleep(3)
+        try:
+            r = sess.get(
+                "https://api.bilibili.com/x/web-interface/search/type",
+                params={"search_type": "video", "keyword": query, "page": page},
+                headers={"Referer": "https://search.bilibili.com/"},
+                timeout=10,
+            )
+            body = r.json() if r.status_code == 200 else {}
+            if r.status_code == 200 and body.get("code") == 0:
+                return (body.get("data") or {}).get("result") or [], ""
+            reason = f"HTTP {r.status_code} code={body.get('code')}"
+        except Exception as ex:
+            reason = type(ex).__name__
+    return None, reason
+
+
 def discover_bilibili_vertical(
     queries: list[str],
     dedup: DedupManager,
@@ -409,89 +447,105 @@ def discover_bilibili_vertical(
     page_start: int = 1,
     pages_per_q: int = 2,
     max_bvs_to_check: int = 500,
+    skip: SkipCache | None = None,
+    deferred: list | None = None,
 ) -> list[dict]:
-    """Search Bilibili via curl_cffi Chrome TLS (zero HTTP 412!) & pre-verify Portrait (height > width) via view API!"""
+    """Tìm Bilibili rồi kiểm tra khung dọc qua view API trước khi tải.
+
+    Bị chặn (HTTP 412) BILI_BLOCK_LIMIT từ khóa liên tiếp thì dừng ngay, đưa các từ khóa còn lại vào
+    `deferred` để nơi gọi chạy lại sau khi đã làm việc với nguồn khác.
+    """
     sess = creq.Session(impersonate="chrome")
     try:
         sess.get("https://www.bilibili.com/", timeout=10)
-    except Exception:
-        pass
+    except Exception as ex:
+        print(f"    [Bilibili] Không mở được trang chủ: {type(ex).__name__}", flush=True)
 
     raw_bvs = {}
+    blocked: list[str] = []
+    too_long = 0
     for idx_q, q in enumerate(queries, 1):
         for pg in range(page_start, page_start + pages_per_q):
             time.sleep(random.uniform(0.22, 0.45))
-            try:
-                items = None
-                for attempt in range(3):
-                    r = sess.get(
-                        "https://api.bilibili.com/x/web-interface/search/type",
-                        params={"search_type": "video", "keyword": q, "page": pg},
-                        headers={"Referer": "https://search.bilibili.com/"},
-                        timeout=10,
-                    )
-                    try:
-                        body = r.json() if r.status_code == 200 else {}
-                    except Exception:
-                        body = {}
-                    if r.status_code == 200 and body.get("code") == 0:
-                        items = (body.get("data") or {}).get("result") or []
-                        break
-                    print(f"    [Bilibili] '{q}' p{pg} thử {attempt + 1}/3 lỗi: HTTP {r.status_code} code={body.get('code')} — chờ rồi thử lại", flush=True)
-                    time.sleep(4 * (attempt + 1))
-                if not items:
-                    break
-                for it in items:
-                    bvid = it.get("bvid")
-                    if not bvid or f"bilibili:{bvid}" in dedup.known_platform_ids:
-                        continue
-                    if any(bvid in fn for fn in existing_files):
-                        continue
-                    title = strip_html(it.get("title") or "")
-                    desc = strip_html(it.get("description") or "")
-                    if not is_strict_vslg_relevant(title, desc, "bilibili"):
-                        continue
-                    raw_bvs.setdefault(bvid, {
-                        "platform": "bilibili",
-                        "item_id": bvid,
-                        "url": f"https://www.bilibili.com/video/{bvid}/",
-                        "title": title,
-                        "snippet": desc,
-                        "query": q,
-                    })
-            except Exception:
+            items, reason = _bili_search_page(sess, q, pg)
+            if items is None:
+                blocked.append(q)
                 break
+            blocked.clear()
+            if not items:
+                break
+            for it in items:
+                bvid = it.get("bvid")
+                if not bvid or f"bilibili:{bvid}" in dedup.known_platform_ids:
+                    continue
+                if skip is not None and skip.should_skip("bilibili", bvid):
+                    continue
+                if any(bvid in fn for fn in existing_files):
+                    continue
+                dur = parse_bili_duration(it.get("duration") or "")
+                if dur is not None and (dur < 5 or dur > 260):
+                    too_long += 1
+                    continue
+                title = strip_html(it.get("title") or "")
+                desc = strip_html(it.get("description") or "")
+                if not is_strict_vslg_relevant(title, desc, "bilibili"):
+                    continue
+                raw_bvs.setdefault(bvid, {
+                    "platform": "bilibili",
+                    "item_id": bvid,
+                    "url": f"https://www.bilibili.com/video/{bvid}/",
+                    "title": title,
+                    "snippet": desc,
+                    "query": q,
+                })
+        if len(blocked) >= BILI_BLOCK_LIMIT:
+            rest = blocked + queries[idx_q:]
+            print(f"    [Bilibili] Bị chặn {len(blocked)} từ khóa liên tiếp ({reason}) ở {idx_q}/{len(queries)} — tạm nghỉ, để lại {len(rest)} từ khóa", flush=True)
+            if deferred is not None:
+                deferred.extend(rest)
+            break
         if idx_q % 20 == 0 or idx_q == len(queries):
-            print(f"    [Bilibili Search {idx_q}/{len(queries)}] Unseen washer BVs={len(raw_bvs)}", flush=True)
+            print(f"    [Bilibili Search {idx_q}/{len(queries)}] Unseen BVs={len(raw_bvs)}", flush=True)
         if len(raw_bvs) >= max_bvs_to_check + 120:
             break
 
     bv_list = list(raw_bvs.values())[:max_bvs_to_check]
-    print(f"  [Bilibili API] Pre-checking Portrait (height > width) on {len(bv_list)} unseen BVs via curl_cffi...", flush=True)
+    print(f"  [Bilibili API] Kiểm tra khung hình {len(bv_list)} video (đã loại {too_long} video sai thời lượng từ kết quả tìm)...", flush=True)
 
     vert_bvs = []
+    view_fails = 0
     for idx_b, cand in enumerate(bv_list, 1):
         time.sleep(random.uniform(0.12, 0.24))
         try:
             vr = sess.get(f"https://api.bilibili.com/x/web-interface/view?bvid={cand['item_id']}", timeout=8)
-            if vr.status_code != 200:
-                continue
-            d = vr.json().get("data") or {}
-            dur = int(d.get("duration") or 0)
-            if dur < 5 or dur > 260:
-                continue
-            dim = d.get("dimension") or {}
-            w, h, rot = int(dim.get("width") or 0), int(dim.get("height") or 0), int(dim.get("rotate") or 0)
-            if rot in (1, 90, 270):
-                w, h = h, w
-            if w > 0 and h > w and (h / float(w)) >= 1.12:
-                cand["cid"] = d.get("cid")
-                cand["width_hint"] = w
-                cand["height_hint"] = h
-                cand["duration_hint"] = dur
-                vert_bvs.append(cand)
-        except Exception:
+            d = (vr.json().get("data") or {}) if vr.status_code == 200 else {}
+            reason = f"HTTP {vr.status_code}"
+        except Exception as ex:
+            d, reason = {}, type(ex).__name__
+        dim = d.get("dimension") or {}
+        w, h, rot = int(dim.get("width") or 0), int(dim.get("height") or 0), int(dim.get("rotate") or 0)
+        if not d or w <= 0 or h <= 0:
+            view_fails += 1
+            if view_fails >= 8:
+                print(f"    [Bilibili] View API lỗi 8 lần liên tiếp ({reason}) — bỏ {len(bv_list) - idx_b} video chưa kiểm tra", flush=True)
+                break
             continue
+        view_fails = 0
+        dur = int(d.get("duration") or 0)
+        if dur < 5 or dur > 260:
+            if skip is not None:
+                skip.add("bilibili", cand["item_id"], "duration")
+            continue
+        if rot in (1, 90, 270):
+            w, h = h, w
+        if h > w and (h / float(w)) >= 1.12:
+            cand["cid"] = d.get("cid")
+            cand["width_hint"] = w
+            cand["height_hint"] = h
+            cand["duration_hint"] = dur
+            vert_bvs.append(cand)
+        elif skip is not None:
+            skip.add("bilibili", cand["item_id"], "horizontal")
         if idx_b % 100 == 0:
             print(f"    [Bilibili Dim Check {idx_b}/{len(bv_list)}] Confirmed vertical 9:16 BVs={len(vert_bvs)}", flush=True)
 
@@ -512,7 +566,11 @@ def discover_haokan_api(queries: list[str]) -> list[dict]:
             )
             if r.status_code != 200:
                 continue
-            items = ((r.json().get("data") or {}).get("list")) or []
+            body = r.json()
+            if body.get("errno"):
+                print(f"  [Haokan API] Cổng tìm kiếm từ chối (errno={body['errno']}) — bỏ qua nguồn này", flush=True)
+                break
+            items = ((body.get("data") or {}).get("list")) or []
             for it in items:
                 vid = str(it.get("vid") or "")
                 title = strip_html(it.get("title") or "")
@@ -548,6 +606,8 @@ def discover_yahoo_multi_cn(
             p_start = page_start if idx < 95 else 1  # Wave 2 queries (idx >= 95) start from page 1!
             jobs.append((pf, q, p_start, pgs))
 
+    # Nguồn cho nhiều video nhất chạy trước, để nếu Yahoo từ chối giữa chừng thì phần đáng giá đã xong
+    jobs.sort(key=lambda j: YAHOO_PRIORITY.get(j[0], 9))
     by_pf = defaultdict(dict)
 
     def _worker(job):
@@ -555,10 +615,11 @@ def discover_yahoo_multi_cn(
         site_p, regex, tmpl = CN_SITE_PATTERNS[pf]
         found = []
         for pg in range(p_start, p_start + pgs):
+            if YAHOO.stopped:
+                break
             time.sleep(random.uniform(0.12, 0.35))
             try:
-                with DDGS(timeout=8) as d:
-                    res = list(d.text(f"{site_p} {q}", backend="yahoo", max_results=10, page=pg))
+                res = YAHOO.search(f"{site_p} {q}", page=pg)
                 if not res:
                     break
                 for r in res:
@@ -579,7 +640,7 @@ def discover_yahoo_multi_cn(
                         "snippet": body,
                         "query": q,
                     })
-            except Exception:
+            except YahooBlocked:
                 break
         return found
 
@@ -593,11 +654,11 @@ def discover_yahoo_multi_cn(
             try:
                 for c in fut.result():
                     by_pf[c["platform"]].setdefault(c["item_id"], c)
-            except Exception:
-                pass
+            except Exception as ex:
+                print(f"    [Yahoo] Lượt tìm hỏng: {type(ex).__name__}: {str(ex)[:120]}", flush=True)
             if done_n % 120 == 0 or done_n == len(jobs):
                 counts = {k: len(v) for k, v in by_pf.items()}
-                print(f"    [Yahoo {done_n}/{len(jobs)}] Discovered: {counts}", flush=True)
+                print(f"    [Yahoo {done_n}/{len(jobs)}] Discovered: {counts} | Phản hồi: {dict(YAHOO.stats)}", flush=True)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
@@ -728,7 +789,48 @@ def download_xhs_direct_token(raw_url: str, out_mp4: str, fallback_title: str) -
         return False, fallback_title
 
 
+def pick_haokan_stream(meta: dict, vertical_only: bool = True) -> tuple[str, str]:
+    """Chọn luồng Haokan từ curVideoMeta trước khi tải. vodVideoHW có dạng 'CAO$$RỘNG'. Trả về (url, lý do hỏng)."""
+    saw_horizontal = False
+    for c in sorted(meta.get("clarityUrl") or [], key=lambda x: float(x.get("videoSize") or 0), reverse=True):
+        url = str(c.get("url") or "")
+        if not url.startswith("http") or float(c.get("videoSize") or 0) > 65:
+            continue
+        m = re.fullmatch(r"(\d+)\$\$(\d+)", str(c.get("vodVideoHW") or ""))
+        if m and vertical_only:
+            vh, vw = int(m.group(1)), int(m.group(2))
+            if vh / float(max(vw, 1)) < 1.12:
+                saw_horizontal = True
+                continue
+        return url, ""
+    return "", "horizontal" if saw_horizontal else "parse_failed"
+
+
+def fetch_haokan(vid: str, out_mp4: str, work_dir: str, vertical_only: bool = True) -> tuple[bool, str, str]:
+    """Đọc thông tin Haokan, loại video ngang/sai thời lượng/lạc đề TRƯỚC khi tải. Trả về (ok, tiêu đề, lý do hỏng)."""
+    hk = HaokanVideoClient(work_dir=work_dir, disable_print=True, max_retries=1)
+    parsed = hk.parsefromurl(f"https://haokan.baidu.com/v?vid={vid}", request_overrides={"timeout": 8})
+    raw = (parsed[0].get("raw_data") if parsed else None) or {}
+    meta = (((raw.get("data") or {}).get("apiData") or {}).get("curVideoMeta")) or {}
+    title = (meta.get("title") or "").strip()
+    if not meta:
+        return False, title, "parse_failed"
+    url, reason = pick_haokan_stream(meta, vertical_only)
+    if reason == "horizontal":
+        return False, title, reason
+    if not is_topic_relevant(title, "", "haokan"):
+        return False, title, "irrelevant"
+    dur = float(meta.get("duration") or 0)
+    if dur and (dur < 4.5 or dur > 300):
+        return False, title, "duration"
+    if not url:
+        return False, title, reason
+    ok = stream_download_file(url, out_mp4, headers={"Referer": "https://haokan.baidu.com/"})
+    return ok, title, "" if ok else "download_failed"
+
+
 def download_cn_candidate(cand: dict, staging_dir: str) -> dict | None:
+    """Tải một link. Hỏng thì trả None và ghi lý do vào cand['fail'] (dùng cho SkipCache và báo cáo)."""
     pf = cand["platform"]
     if pf in ("youtube", "youtube_shorts"):
         return None  # HARD BLOCK ON YOUTUBE
@@ -744,6 +846,14 @@ def download_cn_candidate(cand: dict, staging_dir: str) -> dict | None:
         if pf == "bilibili":
             ok, rtitle = download_bilibili_mp4(iid, cand.get("cid"), tmp_mp4, rtitle)
             if not ok:
+                cand["fail"] = "download_failed"
+                if os.path.exists(tmp_mp4):
+                    os.remove(tmp_mp4)
+                return None
+        elif pf == "haokan":
+            ok, rtitle, why = fetch_haokan(iid, tmp_mp4, staging_dir, ACTIVE_TOPIC["vertical_only"])
+            if not ok:
+                cand["fail"] = why
                 if os.path.exists(tmp_mp4):
                     os.remove(tmp_mp4)
                 return None
@@ -759,10 +869,16 @@ def download_cn_candidate(cand: dict, staging_dir: str) -> dict | None:
                 inf = ydl.extract_info(cand["url"], download=False)
                 rtitle = (inf.get("title") or rtitle).strip()
                 if not is_strict_vslg_relevant(rtitle, cand.get("snippet", ""), pf, q_origin):
+                    cand["fail"] = "irrelevant"
+                    return None
+                zw, zh = int(inf.get("width") or 0), int(inf.get("height") or 0)
+                if ACTIVE_TOPIC["vertical_only"] and zw > 0 and zh > 0 and zh / float(zw) < 1.12:
+                    cand["fail"] = "horizontal"
                     return None
                 ydl.download([cand["url"]])
         else:
             dl_ok = False
+            cand["fail"] = "parse_failed"
             if pf == "xiaohongshu" and "xsec_token=" in raw_url:
                 ok_tok, rtitle = download_xhs_direct_token(raw_url, tmp_mp4, rtitle)
                 if ok_tok and is_strict_vslg_relevant(rtitle, cand.get("snippet", ""), pf, q_origin):
@@ -773,7 +889,6 @@ def download_cn_candidate(cand: dict, staging_dir: str) -> dict | None:
             if not dl_ok:
                 client_map = {
                     "weibo": [CommonVideoClientBuilder.REGISTERED_MODULES.get("KedouVideoClient")],
-                    "haokan": [HaokanVideoClient, CommonVideoClientBuilder.REGISTERED_MODULES.get("KedouVideoClient")],
                     "acfun": [CommonVideoClientBuilder.REGISTERED_MODULES.get("KedouVideoClient"), AcFunVideoClient],
                 }
                 clients = client_map.get(pf, [CommonVideoClientBuilder.REGISTERED_MODULES.get("KedouVideoClient")])
@@ -790,18 +905,20 @@ def download_cn_candidate(cand: dict, staging_dir: str) -> dict | None:
                         continue
                     if pf == "xiaohongshu":
                         if any(h in dl_url for h in ("ci.xiaohongshu.com", "sns-webpic", "sns-img")):
+                            cand["fail"] = "image_note"
                             return None
                         if "/stream/1/10/19/" in dl_url or "_19.mp4" in dl_url:
+                            cand["fail"] = "watermark"
                             return None
                     rtitle = (v0.get("title") or rtitle).strip()
                     if not is_strict_vslg_relevant(rtitle, f"{cand.get('title','')} {cand.get('snippet','')}", pf, q_origin):
+                        cand["fail"] = "irrelevant"
                         return None
+                    cand["fail"] = "download_failed"
 
                     hdrs = dict(v0.get("default_download_headers") or {})
                     if pf == "weibo":
                         hdrs.setdefault("Referer", "https://weibo.com/")
-                    elif pf == "haokan":
-                        hdrs.setdefault("Referer", "https://haokan.baidu.com/")
                     elif pf == "kuaishou":
                         hdrs.setdefault("Referer", "https://www.kuaishou.com/")
                     urls_try = [dl_url]
@@ -833,10 +950,17 @@ def download_cn_candidate(cand: dict, staging_dir: str) -> dict | None:
 
         meta = probe_video_vertical(tmp_mp4)
         if not meta or (ACTIVE_TOPIC["vertical_only"] and not meta["is_vertical"]) or meta["duration"] < 4.5 or meta["duration"] > 300.0:
+            if not meta:
+                cand["fail"] = "bad_file"
+            elif ACTIVE_TOPIC["vertical_only"] and not meta["is_vertical"]:
+                cand["fail"] = "horizontal"
+            else:
+                cand["fail"] = "duration"
             if os.path.exists(tmp_mp4):
                 os.remove(tmp_mp4)
             return None
 
+        cand.pop("fail", None)
         return {
             "platform": pf,
             "item_id": iid,
@@ -849,13 +973,26 @@ def download_cn_candidate(cand: dict, staging_dir: str) -> dict | None:
             "duration": meta["duration"],
             "douyin_vid": meta["douyin_vid"],
         }
-    except Exception:
+    except Exception as ex:
+        cand["fail"] = f"error:{type(ex).__name__}"
         if os.path.exists(tmp_mp4):
             try:
                 os.remove(tmp_mp4)
             except OSError:
                 pass
         return None
+
+
+def build_download_queue(pool_by_pf: dict, platforms: list[str]) -> list[dict]:
+    """Xếp xen kẽ theo trọng số. Nền tảng không có trọng số vẫn được 1 lượt mỗi vòng, không bị bỏ rơi."""
+    lists = {pf: list(pool_by_pf[pf].values()) for pf in platforms if pool_by_pf.get(pf)}
+    queue = []
+    while any(lists.values()):
+        for pf in sorted(lists, key=lambda p: -PLATFORM_WEIGHTS.get(p, 1)):
+            w = PLATFORM_WEIGHTS.get(pf, 1)
+            queue.extend(lists[pf][:w])
+            lists[pf] = lists[pf][w:]
+    return queue
 
 
 def load_cached_scratch_candidates(scratch_root: str) -> list[dict]:
@@ -893,18 +1030,35 @@ def run_massive_vertical_campaign(
     os.makedirs(FAST_SSD_STAGING, exist_ok=True)
 
     dedup = DedupManager(config.DRIVE_PROJECT_ROOT if ACTIVE_TOPIC["name"] == "vslg" else out_dir, config.HISTORY_PATH)
+    skip = SkipCache(
+        config.SKIP_CACHE_PATH,
+        vertical_only=ACTIVE_TOPIC["vertical_only"],
+        terms=terms_fingerprint(ACTIVE_TOPIC["core_terms"], ACTIVE_TOPIC["action_terms"], ACTIVE_TOPIC["bad_terms"]),
+    )
     merged_b = sync_booster_records(dedup)
     existing_files = set(os.listdir(out_dir)) if os.path.exists(out_dir) else set()
     existing_count = len([f for f in existing_files if f.lower().endswith(".mp4")])
     print(
         f"[Init | Topic={ACTIVE_TOPIC['name']} | Prefix={t_prefix}] Output='{out_dir}' has {existing_count} MP4s (synced {merged_b} extra records). "
-        f"Dedup URLs={len(dedup.known_urls)}, VIDs={len(dedup.known_vids)}, PlatformIDs={len(dedup.known_platform_ids)}",
+        f"Dedup URLs={len(dedup.known_urls)}, VIDs={len(dedup.known_vids)}, PlatformIDs={len(dedup.known_platform_ids)}, link hỏng đã nhớ={len(skip)}",
         flush=True,
     )
 
     platforms = ["douyin", "xiaohongshu", "bilibili", "kuaishou", "haokan", "ixigua", "weibo", "zhihu", "acfun", "weishi"]
     pool_by_pf = defaultdict(dict)
     priority_seeds = []
+    skipped_known_bad = 0
+
+    def add_candidates(cands):
+        nonlocal skipped_known_bad
+        for c in cands:
+            pf, iid = c["platform"], c["item_id"]
+            if dedup.is_duplicate_candidate(c["url"], pf, iid) or any(iid[-12:] in fn for fn in existing_files):
+                continue
+            if skip.should_skip(pf, iid):
+                skipped_known_bad += 1
+                continue
+            pool_by_pf[pf].setdefault(iid, c)
 
     # 0. Load optional extra direct URLs file (e.g. from authenticated browser subagent!)
     if extra_urls_file and os.path.exists(extra_urls_file):
@@ -926,99 +1080,83 @@ def run_massive_vertical_campaign(
 
     if not seeds_only:
         # 1. Load cached undownloaded candidates from scratch
-        for c in load_cached_scratch_candidates(scratch_root):
-            pf, iid, cu = c["platform"], c["item_id"], c["url"]
-            if not dedup.is_duplicate_candidate(cu, pf, iid):
-                pool_by_pf[pf].setdefault(iid, c)
+        add_candidates(load_cached_scratch_candidates(scratch_root))
 
         # 2. Bilibili Direct API (via curl_cffi Chrome TLS!) + Vertical Dimension Pre-Check
         bili_q_list = (queries_list[90:] + queries_list[:60]) if len(queries_list) > 90 else list(queries_list)
-        bili_verts = discover_bilibili_vertical(
-            bili_q_list,
-            dedup=dedup,
-            existing_files=existing_files,
-            page_start=page_start,
-            pages_per_q=2,
-            max_bvs_to_check=420,
-        )
-        for c in bili_verts:
-            if not dedup.is_duplicate_candidate(c["url"], "bilibili", c["item_id"]):
-                pool_by_pf["bilibili"].setdefault(c["item_id"], c)
+        bili_deferred: list[str] = []
+        bili_kw = dict(dedup=dedup, existing_files=existing_files, page_start=page_start, pages_per_q=2, max_bvs_to_check=420, skip=skip)
+        add_candidates(discover_bilibili_vertical(bili_q_list, deferred=bili_deferred, **bili_kw))
 
         # 3. Baidu Haokan Direct API
-        for c in discover_haokan_api(queries_list):
-            if not dedup.is_duplicate_candidate(c["url"], "haokan", c["item_id"]):
-                pool_by_pf["haokan"].setdefault(c["item_id"], c)
+        add_candidates(discover_haokan_api(queries_list))
 
         # 4. Yahoo Multi-Platform Discovery across all Chinese portals
         yahoo_pfs = ["douyin", "xiaohongshu", "weibo", "ixigua", "haokan", "acfun", "zhihu"]
-        y_found = discover_yahoo_multi_cn(queries_list, yahoo_pfs, page_start=page_start, pages_dy=3, pages_other=2)
-        for pf, clist in y_found.items():
-            for c in clist:
-                if not dedup.is_duplicate_candidate(c["url"], pf, c["item_id"]) and not any(c["item_id"][-12:] in fn for fn in existing_files):
-                    pool_by_pf[pf].setdefault(c["item_id"], c)
+        for clist in discover_yahoo_multi_cn(queries_list, yahoo_pfs, page_start=page_start, pages_dy=3, pages_other=2).values():
+            add_candidates(clist)
 
         # 5. Mainland Baidu Mobile + 360 Search Discovery
-        mb_found = discover_mbaidu_and_360_cn(queries_list, platforms)
-        for pf, clist in mb_found.items():
-            for c in clist:
-                if not dedup.is_duplicate_candidate(c["url"], pf, c["item_id"]) and not any(c["item_id"][-12:] in fn for fn in existing_files):
-                    pool_by_pf[pf].setdefault(c["item_id"], c)
+        for clist in discover_mbaidu_and_360_cn(queries_list, platforms).values():
+            add_candidates(clist)
+
+        # 6. Bilibili đã được nghỉ trong lúc chạy các nguồn trên: chạy nốt từ khóa còn lại
+        if bili_deferred:
+            print(f"  [Bilibili] Chạy tiếp {len(bili_deferred)} từ khóa để lại lúc bị chặn", flush=True)
+            still: list[str] = []
+            add_candidates(discover_bilibili_vertical(bili_deferred, deferred=still, **bili_kw))
+            if still:
+                print(f"  [Bilibili] Vẫn bị chặn: {len(still)} từ khóa chưa tìm được trong đợt này", flush=True)
 
     print("\n[Discovery Summary — Brand-New Unseen Candidates by Chinese Platform]:", flush=True)
     for pf in platforms:
         print(f"  - {pf:12s}: {len(pool_by_pf[pf])} unseen candidates", flush=True)
 
-    # Interleave ALL candidates across platforms (4 Douyin : 3 Bilibili : 1 Xiaohongshu : 2 Weibo : 1 Ixigua/Haokan/AcFun/Zhihu)
-    lists_by_pf = {pf: list(pool_by_pf[pf].values()) for pf in platforms}
-    cursors = {pf: 0 for pf in platforms}
-    weights = [
-        ("douyin", 5),
-        ("bilibili", 3),
-        ("weibo", 2),
-        ("xiaohongshu", 1),
-        ("ixigua", 1),
-        ("haokan", 1),
-        ("acfun", 1),
-        ("zhihu", 1),
-        ("weishi", 1),
-    ]
+    if skipped_known_bad:
+        print(f"  (bỏ qua {skipped_known_bad} link đã biết là hỏng/ngang/lạc đề từ các đợt trước)", flush=True)
 
-    queue = []
-    while True:
-        added_in_round = 0
-        for pf, w in weights:
-            lst = lists_by_pf[pf]
-            for _ in range(w):
-                if cursors[pf] < len(lst):
-                    queue.append(lst[cursors[pf]])
-                    cursors[pf] += 1
-                    added_in_round += 1
-        if added_in_round == 0:
-            break
+    queue = build_download_queue(pool_by_pf, platforms)
 
     print(f"[Download Engine] Total queued candidates={len(queue)} | Target new vertical videos={max_new_videos}\n", flush=True)
 
     saved_new = 0
     saved_by_pf = defaultdict(int)
+    tried_by_pf = defaultdict(int)
+    fails_by_pf = defaultdict(lambda: defaultdict(int))
+
+    def note_fail(c, reason):
+        fails_by_pf[c["platform"]][reason] += 1
+        skip.add(c["platform"], c["item_id"], reason)
+
     q_idx = 0
     batch_size = 24
 
     while q_idx < len(queue) and saved_new < max_new_videos:
         batch = queue[q_idx : q_idx + batch_size]
-        q_idx += batch_size
+        q_idx += len(batch)
 
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
         try:
-            futs = [pool.submit(download_cn_candidate, c, FAST_SSD_STAGING) for c in batch]
-            done_f, _ = concurrent.futures.wait(futs, timeout=50)
+            futs = {pool.submit(download_cn_candidate, c, FAST_SSD_STAGING): c for c in batch}
+            done_f, late_f = concurrent.futures.wait(futs, timeout=50)
+            not_started = {fut for fut in late_f if fut.cancel()}
+            queue.extend(futs[fut] for fut in not_started)  # chưa kịp chạy: xếp lại cuối hàng
+            for fut, c in futs.items():
+                if fut not in not_started:
+                    tried_by_pf[c["platform"]] += 1
+            for fut in late_f - not_started:
+                note_fail(futs[fut], "timeout")
             for fut in done_f:
                 try:
                     res = fut.result()
-                except Exception:
+                except Exception as ex:
+                    note_fail(futs[fut], f"error:{type(ex).__name__}")
                     continue
-                if not res or saved_new >= max_new_videos:
-                    if res and os.path.exists(res["local_path"]):
+                if not res:
+                    note_fail(futs[fut], futs[fut].get("fail") or "unknown")
+                    continue
+                if saved_new >= max_new_videos:
+                    if os.path.exists(res["local_path"]):
                         try:
                             os.remove(res["local_path"])
                         except OSError:
@@ -1027,6 +1165,7 @@ def run_massive_vertical_campaign(
 
                 is_dup, md5_v = dedup.is_duplicate_file(res["local_path"], res["douyin_vid"])
                 if is_dup:
+                    note_fail(futs[fut], "duplicate")
                     try:
                         os.remove(res["local_path"])
                     except OSError:
@@ -1081,6 +1220,11 @@ def run_massive_vertical_campaign(
     # Final CSV sync & staging cleanup
     total_csv_rows = rebuild_vertical_csv(out_dir, csv_path, dedup.history_records)
     shutil.rmtree(FAST_SSD_STAGING, ignore_errors=True)
+    print("\n[Kết quả theo nguồn] nguồn: đã thử / lưu được | lý do hỏng", flush=True)
+    for pf in platforms:
+        if tried_by_pf[pf]:
+            why = ", ".join(f"{k}={v}" for k, v in sorted(fails_by_pf[pf].items(), key=lambda kv: -kv[1]))
+            print(f"  - {pf:12s}: {tried_by_pf[pf]} / {saved_by_pf[pf]} | {why}", flush=True)
     print(
         f"\n[CAMPAIGN WAVE COMPLETE in {time.time()-t0:.1f}s] Added +{saved_new} new videos ({dict(saved_by_pf)}) -> Folder Total = {total_csv_rows} MP4s in '{out_dir}'!",
         flush=True,

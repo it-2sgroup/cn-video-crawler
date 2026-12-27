@@ -11,10 +11,15 @@ Công cụ AI đa năng dùng chung cho **mọi chủ đề / sản phẩm / chi
   - `cn_video_crawler/vertical_crawler.py`: Động cơ chính quét & tải hàng loạt video dọc `9:16` không logo cho **bất kỳ chủ đề nào** (hỗ trợ `--preset`, `--query`, `--keywords-file`, `--must-contain`, `--prefix`, `--output-dir`, `--urls-file`).
   - `cn_video_crawler/nologin_portal_crawler.py`: Động cơ quét cổng công khai không cần đăng nhập (`Baidu Haokan` lọc trước `vodVideoHW`, `Weibo H5 API`, `Bilibili Shorts`).
   - `cn_video_crawler/downloader.py`, `discovery.py`, `analyzer.py`, `dedup.py`, `config.py`, `cli.py`.
+  - `cn_video_crawler/yahoo_search.py`: tìm Yahoo bằng Chrome cố định, đọc cả bố cục máy tính và mobile, tự nghỉ khi bị từ chối.
+  - `cn_video_crawler/skip_cache.py`: nhớ link hỏng để không thử lại.
+  - `tests/`: chạy bằng `python -X utf8 -m unittest discover -s tests`.
   - `presets/template_topic.json`: Mẫu cấu hình JSON để tạo nhanh chiến dịch cho bất kỳ sản phẩm/ngành hàng mới nào.
 - **Dữ liệu & Lịch sử chống trùng (`$DATA_ROOT\cn-video-crawler`):** `D:\data\cn-video-crawler\`
+  - `skip_candidates.jsonl`: link đã thử và hỏng (video ngang, bài ảnh, lạc đề...), đợt sau tự bỏ qua. Xóa file này nếu muốn thử lại tất cả.
+  - `crawl_history.json.bak`: bản sao lịch sử, tự dùng khi file chính bị hỏng.
   - `crawl_history.json`: Cơ sở dữ liệu lịch sử toàn cục (`MD5` + `vid` + `platform_id`) tránh tải trùng lặp giữa các đợt.
-  - `outputs\<ten_chien_dich>\`: Nơi lưu video mặc định cho các chủ đề mới nếu không truyền `--output-dir` riêng.
+  - `outputs\<ten_chien_dich>\`: Nơi lưu video mặc định cho các chủ đề mới nếu không truyền `--output-dir` riêng. Preset `vslg` tích hợp sẵn cũng lưu ở đây (`outputs\vslg_9x16`), không ghi lên Google Drive; muốn lưu nơi khác thì truyền `--output-dir`.
 
 ---
 

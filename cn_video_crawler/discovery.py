@@ -8,9 +8,9 @@ from dataclasses import dataclass, asdict
 from typing import List, Dict, Optional
 
 from curl_cffi import requests as creq
-from ddgs import DDGS
 import yt_dlp
 
+from .yahoo_search import YAHOO, YahooBlocked
 from .config import (
     CORE_RELEVANCE_TERMS,
     CLEANING_ACTION_TERMS,
@@ -130,8 +130,7 @@ def search_yahoo_platform(
     for page in range(1, max(1, pages) + 1):
         time.sleep(random.uniform(0.18, 0.55))
         try:
-            with DDGS() as ddgs:
-                results = list(ddgs.text(full_q, backend="yahoo", max_results=max_results, page=page))
+            results = YAHOO.search(full_q, page=page)[:max_results]
             if not results:
                 break
             for r in results:
@@ -159,8 +158,8 @@ def search_yahoo_platform(
                         query=query,
                     )
                 )
-        except Exception:
-            break
+        except YahooBlocked:
+            break  # YAHOO đã tự đếm và in lý do
     return out
 
 
